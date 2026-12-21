@@ -171,12 +171,45 @@ static Str str(const char *format, ...) {
 }
 static uint64_t mask(int size) { return size >= 8 ? ~UINT64_C(0) : (UINT64_C(1) << (size * 8)) - 1; }
 
+static int snippet_mode;
+static const uint64_t redirect_sites[48] = {
+    0x47c6dcull, 0x7e45beull, 0x7e4642ull, 0x7e6239ull, 0x7f706dull, 0x7f70adull,
+    0x7f79e5ull, 0x7f7be8ull, 0x7f7dbdull, 0x805898ull, 0x805d18ull, 0x806269ull,
+    0x8062f0ull, 0x809d62ull, 0x80a4c9ull, 0x80a876ull, 0xab9f0dull, 0xdca3edull,
+    0xee596aull, 0xee5a8aull, 0xee5baaull, 0xef06f1ull, 0xef6992ull, 0x1044943ull,
+    0x12a4416ull, 0x143af8cull, 0x143e2b2ull, 0x1514c4dull, 0x1515fabull, 0x1516030ull,
+    0x15dc1f7ull, 0x173456eull, 0x17f9d26ull, 0x180f647ull, 0x18bc4f7ull, 0x18bc50dull,
+    0x19084f5ull, 0x1908518ull, 0x1908522ull, 0x190854cull, 0x1a4abcaull, 0x1dbc308ull,
+    0x1f77d4aull, 0x227784bull, 0x2277892ull, 0x2313dadull, 0x2313db7ull, 0x2315d71ull,
+};
+static int is_redirect_site(uint64_t off, int *disp_at) {
+    if (snippet_mode || !base) return 0;
+    size_t lo = 0, hi = sizeof(redirect_sites) / sizeof(redirect_sites[0]);
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (redirect_sites[mid] == off) {
+            const uint8_t *p = (const uint8_t *)(uintptr_t)(base + off);
+            const int d = p[0] == 0xc5 ? 4 : p[0] == 0xc4 ? 5 : 0;
+            if (!d) return 0;
+            if (disp_at) *disp_at = d;
+            return 1;
+        }
+        if (redirect_sites[mid] < off) lo = mid + 1; else hi = mid;
+    }
+    return 0;
+}
+
 /* The address of a memory operand (image offsets for rip-relative); 0: not translatable. */
 static int address(uint64_t off, const BbInsn *in, const BbOp *op, Str *s, int *stack) {
     if (op->segment) return 0;
     char text[200] = "";
     size_t n = 0;
-    if (op->base == 0xfe) {
+    int disp_at = 0;
+    if (op->base == 0xfe && is_redirect_site(off, &disp_at)) {
+        n += (size_t)snprintf(text + n, sizeof(text) - n,
+                              "((B + 0x%" PRIx64 "ull) + (uint64_t)(int64_t)rc_ld_disp32(B + 0x%" PRIx64 "ull))",
+                              off + in->length, off + (uint64_t)disp_at);
+    } else if (op->base == 0xfe) {
         n += (size_t)snprintf(text + n, sizeof(text) - n, "(B + 0x%" PRIx64 "ull)", off + in->length + (uint64_t)op->disp);
     } else {
         n += (size_t)snprintf(text + n, sizeof(text) - n, "(0x%" PRIx64 "ull", (uint64_t)op->disp);
@@ -207,8 +240,9 @@ static int read_op(uint64_t off, const BbInsn *in, const BbOp *op, int size, Str
         Str a;
         int stack;
         if (!address(off, in, op, &a, &stack)) return 0;
-        const int ro = op->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)op->disp);
-        *v = str("%s(%s, %d)", ld_fn(stack, ro), a.s, op->size);
+        const int live_redir = op->base == 0xfe && is_redirect_site(off, NULL);
+        const int ro = !live_redir && op->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)op->disp);
+        *v = str("%s(%s, %d)", live_redir ? "rc_ld_plain" : ld_fn(stack, ro), a.s, op->size);
         return 1;
     }
     return 0;
@@ -487,6 +521,22 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
     const int m = in->mnemonic;
     const BbOp *d = &in->op[0], *s = &in->op[1];
     Str a, b, w;
+    if (!snippet_mode && base) {
+        if (off == 0x21d72f0ull) {
+            emit("if (*(const volatile uint8_t *)(uintptr_t)(B + 0x21d72f0ull) == 0x31) { r[RSI] = 0; } "
+                 "else { r[RSI] = (uint32_t)%s((0xd8ull + r[RBX]), 4); }\n", ld_fn(0, 0));
+            return 1;
+        }
+        if (off == 0x21d7bbcull) {
+            emit("if (*(const volatile uint8_t *)(uintptr_t)(B + 0x21d7bbcull) == 0xe9 || " COND ") goto L_21d7ca0;\n", 4);
+            return 1;
+        }
+        if (off == 0x229faaeull) {
+            emit("if (*(const volatile uint8_t *)(uintptr_t)(B + 0x229faa8ull) == 0xc7) { %s((0xacull + r[RBX]), 4, 0); } "
+                 "else { %s((0xacull + r[RBX]), 4, (r[RAX] & 0xffffffffull)); }\n", st_fn(0), st_fn(0));
+            return 1;
+        }
+    }
     if (!in->lock && translate_string(in)) return 1;
     if (in->rep || in->repne) return 0;
     if (in->lock || m == M(XADD) || m == M(CMPXCHG)) return translate_atomic(off, in);
@@ -765,8 +815,9 @@ static int vread(uint64_t off, const BbInsn *in, const BbOp *op, Str *v) {
         Str a;
         int stack;
         if (!address(off, in, op, &a, &stack)) return 0;
-        const int ro = op->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)op->disp);
-        *v = str("%s(%s, %d)", vld_fn(ro), a.s, op->size);
+        const int live_redir = op->base == 0xfe && is_redirect_site(off, NULL);
+        const int ro = !live_redir && op->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)op->disp);
+        *v = str("%s(%s, %d)", live_redir ? "rc_vld_live" : vld_fn(ro), a.s, op->size);
         return 1;
     }
     if (gpr(op)) {
@@ -855,9 +906,11 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
             Str ad;
             int stack;
             if (!address(off, in, src, &ad, &stack)) return 0;
-            const int ro = src->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)src->disp);
-            if (in->vex) emit("rc_vset(&xmm[%d], %s(%s, %d), 16, 1);\n", d->reg, vld_fn(ro), ad.s, bytes);
-            else emit("{ const BbVec rr = %s(%s, %d); memcpy(xmm[%d].b, rr.b, 16); }\n", vld_fn(ro), ad.s, bytes, d->reg);
+            const int live_redir = src->base == 0xfe && is_redirect_site(off, NULL);
+            const int ro = !live_redir && src->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)src->disp);
+            const char *fn = live_redir ? "rc_vld_live" : vld_fn(ro);
+            if (in->vex) emit("rc_vset(&xmm[%d], %s(%s, %d), 16, 1);\n", d->reg, fn, ad.s, bytes);
+            else emit("{ const BbVec rr = %s(%s, %d); memcpy(xmm[%d].b, rr.b, 16); }\n", fn, ad.s, bytes, d->reg);
             return 1;
         }
         if (!vreg(src)) return 0;
