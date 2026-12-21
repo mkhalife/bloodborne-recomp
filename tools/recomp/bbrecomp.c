@@ -375,6 +375,7 @@ static void emit_interp(uint64_t off, const BbInsn *in, int slow_path) {
          ZydisMnemonicGetString((ZydisMnemonic)in->mnemonic), off, slow_path ? RELOAD_IF : RELOAD, off + in->length);
 }
 
+static int translate_string(const BbInsn *in);
 static int translate_vector(uint64_t off, const BbInsn *in);
 static int translate_bits(uint64_t off, const BbInsn *in);
 static int translate_shift_mul(uint64_t off, const BbInsn *in);
@@ -387,6 +388,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
     const int m = in->mnemonic;
     const BbOp *d = &in->op[0], *s = &in->op[1];
     Str a, b, w;
+    if (!in->lock && translate_string(in)) return 1;
     if (in->rep || in->repne) return 0;
     if (in->lock || m == M(XADD) || m == M(CMPXCHG)) return translate_atomic(off, in);
     const int cc = cc_of(m);
@@ -414,9 +416,19 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         return 1;
     }
     switch (m) {
-    case M(NOP): case M(ENDBR64): case M(PAUSE): case M(PREFETCHNTA): case M(PREFETCHT0):
-    case M(PREFETCHT1): case M(PREFETCHT2): case M(PREFETCHW):
+    case M(NOP): case M(ENDBR64): case M(PAUSE): case M(LFENCE): case M(SFENCE):
+    case M(PREFETCHNTA): case M(PREFETCHT0): case M(PREFETCHT1): case M(PREFETCHT2):
+    case M(PREFETCHW): case M(PREFETCH): case M(CLFLUSH): case M(CLDEMOTE):
         emit("/* %s */\n", ZydisMnemonicGetString((ZydisMnemonic)m));
+        return 1;
+    case M(MFENCE):
+        emit("__atomic_thread_fence(__ATOMIC_SEQ_CST);\n");
+        return 1;
+    case M(CLD):
+        emit("c->flags &= ~(uint64_t)F_DF;\n");
+        return 1;
+    case M(STD):
+        emit("c->flags |= F_DF;\n");
         return 1;
     case M(MOV):
         if (d->type == OP_REG && d->kind != RK_GPR) return 0;
@@ -552,6 +564,67 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
     }
 }
 
+
+/* String moves and stores (movs/stos, with optional rep/repne). */
+static int translate_string(const BbInsn *in) {
+    const int m = in->mnemonic;
+    int size = 0, is_stos = 0;
+    switch (m) {
+    case M(MOVSB): size = 1; break;
+    case M(MOVSW): size = 2; break;
+    case M(MOVSD):
+        if ((in->count && in->op[0].type == OP_REG && in->op[0].kind == RK_VEC) ||
+            (in->count >= 2 && in->op[1].type == OP_REG && in->op[1].kind == RK_VEC))
+            return 0;
+        size = 4;
+        break;
+    case M(MOVSQ): size = 8; break;
+    case M(STOSB): size = 1; is_stos = 1; break;
+    case M(STOSW): size = 2; is_stos = 1; break;
+    case M(STOSD): size = 4; is_stos = 1; break;
+    case M(STOSQ): size = 8; is_stos = 1; break;
+    default: return 0;
+    }
+    const int repeat = in->rep || in->repne;
+    if (!is_stos) {
+        if (!repeat) {
+            emit("{ const int64_t step = (c->flags & F_DF) ? -%d : %d; "
+                 "%s(r[RDI], %d, %s(r[RSI], %d)); r[RSI] += step; r[RDI] += step; }\n",
+                 size, size, st_fn(0), size, ld_fn(0, 0), size);
+        } else {
+            emit("{ const int64_t step = (c->flags & F_DF) ? -%d : %d; uint64_t cnt = r[RCX]; "
+                 "if (step > 0 && cnt > 16 && cnt <= (1ull << 30)) { "
+                 "const uint64_t sp = r[RSI], dp = r[RDI], bytes = cnt * %d; "
+                 "if (dp + bytes <= sp || sp + bytes <= dp || dp <= sp) { "
+                 "%smemmove((void *)dp, (const void *)sp, bytes);%s "
+                 "r[RSI] = sp + bytes; r[RDI] = dp + bytes; r[RCX] = 0; cnt = 0; } } "
+                 "if (cnt) { while (cnt) { %s(r[RDI], %d, %s(r[RSI], %d)); "
+                 "r[RSI] += step; r[RDI] += step; --cnt; } r[RCX] = 0; } }\n",
+                 size, size, size,
+                 func_ordered ? "bb_fence_store(); " : "",
+                 func_ordered ? " bb_fence_load();" : "",
+                 st_fn(0), size, ld_fn(0, 0), size);
+        }
+    } else {
+        if (!repeat) {
+            emit("{ const int64_t step = (c->flags & F_DF) ? -%d : %d; "
+                 "%s(r[RDI], %d, r[RAX]); r[RDI] += step; }\n",
+                 size, size, st_fn(0), size);
+        } else if (size == 1) {
+            emit("{ const int64_t step = (c->flags & F_DF) ? -1 : 1; uint64_t cnt = r[RCX]; "
+                 "if (step > 0 && cnt > 16) { %s"
+                 "memset((void *)r[RDI], (int)(r[RAX] & 0xff), cnt); "
+                 "r[RDI] += cnt; r[RCX] = 0; cnt = 0; } "
+                 "if (cnt) { while (cnt) { %s(r[RDI], 1, r[RAX]); r[RDI] += step; --cnt; } r[RCX] = 0; } }\n",
+                 func_ordered ? "bb_fence_store(); " : "", st_fn(0));
+        } else {
+            emit("{ const int64_t step = (c->flags & F_DF) ? -%d : %d; uint64_t cnt = r[RCX]; "
+                 "if (cnt) { while (cnt) { %s(r[RDI], %d, r[RAX]); r[RDI] += step; --cnt; } r[RCX] = 0; } }\n",
+                 size, size, st_fn(0), size);
+        }
+    }
+    return 1;
+}
 
 /* ---- vector instructions (as src/cpu/interp_vec.c does them) ---- */
 
@@ -742,6 +815,52 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
                              "rr.f[i * 4 + 1] = x[2] %s x[3]; rr.f[i * 4 + 2] = y[0] %s y[1]; rr.f[i * 4 + 3] = y[2] %s y[3];",
                              op, op, op, op);
         return vbinary(off, in, w / 16, w, 1, body.s);
+    }
+    case M(HADDPD): case M(VHADDPD):
+        return vbinary(off, in, w / 16, w, 1,
+                       "rr.fd[i * 2] = a.fd[i * 2] + a.fd[i * 2 + 1]; "
+                       "rr.fd[i * 2 + 1] = b.fd[i * 2] + b.fd[i * 2 + 1];");
+    case M(PHADDD): case M(VPHADDD):
+        return vbinary(off, in, w / 16, w, 1,
+                       "rr.d[i * 4 + 0] = a.d[i * 4] + a.d[i * 4 + 1]; "
+                       "rr.d[i * 4 + 1] = a.d[i * 4 + 2] + a.d[i * 4 + 3]; "
+                       "rr.d[i * 4 + 2] = b.d[i * 4] + b.d[i * 4 + 1]; "
+                       "rr.d[i * 4 + 3] = b.d[i * 4 + 2] + b.d[i * 4 + 3];");
+    case M(PHADDW): case M(VPHADDW):
+        return vbinary(off, in, w / 16, w, 1,
+                       "for (int k = 0; k < 4; ++k) { "
+                       "rr.w[i * 8 + k] = (uint16_t)(a.w[i * 8 + k * 2] + a.w[i * 8 + k * 2 + 1]); "
+                       "rr.w[i * 8 + 4 + k] = (uint16_t)(b.w[i * 8 + k * 2] + b.w[i * 8 + k * 2 + 1]); }");
+    case M(PSADBW): case M(VPSADBW):
+        return vbinary(off, in, w / 8, w, 1,
+                       "uint32_t sum = 0; for (int k = 0; k < 8; ++k) { "
+                       "int df = (int)a.b[i * 8 + k] - (int)b.b[i * 8 + k]; "
+                       "sum += (uint32_t)(df < 0 ? -df : df); } rr.q[i] = sum;");
+    case M(MOVDDUP): case M(VMOVDDUP):
+        if (!vread(off, in, &in->op[1], &a) || !vwrite(off, in, &in->op[0], "rr", w, &s)) return 0;
+        emit("{ const BbVec a = %s; BbVec rr; memset(&rr, 0, sizeof(rr)); "
+             "for (int i = 0; i < %d; i += 2) rr.q[i] = rr.q[i + 1] = a.q[i]; %s }\n",
+             a.s, w / 8, s.s);
+        return 1;
+    case M(CVTPD2PS): case M(VCVTPD2PS): case M(CVTPD2DQ): case M(VCVTPD2DQ):
+    case M(CVTTPD2DQ): case M(VCVTTPD2DQ): {
+        if (!vread(off, in, &in->op[1], &a) || !vwrite(off, in, &in->op[0], "rr", 16, &s)) return 0;
+        const int lanes = in->op[1].size / 8;
+        const int to_ps = m == M(CVTPD2PS) || m == M(VCVTPD2PS);
+        const int trunc = m == M(CVTTPD2DQ) || m == M(VCVTTPD2DQ);
+        emit("{ const BbVec x = %s; BbVec rr; memset(&rr, 0, sizeof(rr)); for (int i = 0; i < %d; ++i) %s %s }\n",
+             a.s, lanes,
+             to_ps ? "rr.f[i] = (float)x.fd[i];"
+                   : str("rr.sd[i] = rc_f2i32(x.fd[i], %d, c->mxcsr);", trunc).s,
+             s.s);
+        return 1;
+    }
+    case M(STMXCSR): case M(VSTMXCSR): {
+        Str ad;
+        int stack;
+        if (in->op[0].type != OP_MEM || !address(off, in, &in->op[0], &ad, &stack)) return 0;
+        emit("%s(%s, 4, c->mxcsr);\n", st_fn(stack), ad.s);
+        return 1;
     }
     case M(CMPPS): case M(VCMPPS): case M(CMPPD): case M(VCMPPD): case M(CMPSS): case M(VCMPSS): case M(CMPSD): case M(VCMPSD): {
         const VOps o = vops3(in);
@@ -1465,25 +1584,44 @@ static int translate_bits(uint64_t off, const BbInsn *in) {
         emit("c->flags = (" FLAGS_NOW " & ~(uint64_t)(F_CF | F_OF)) | (ov ? F_CF | F_OF : 0); fk = FK_CPU; }\n");
         return 1;
     }
-    case M(DIV): case M(IDIV): { /* 32 and 64 bits; a zero divisor or a quotient too wide: the interpreter */
-        if ((size != 4 && size != 8) || !read_op(off, in, d, size, &a)) return 0;
-        if (m == M(DIV) && size == 4)
+    case M(DIV): case M(IDIV): { /* 8, 16, 32 and 64 bits; a zero divisor or a quotient too wide: the interpreter */
+        if ((size != 1 && size != 2 && size != 4 && size != 8) || !read_op(off, in, d, size, &a)) return 0;
+        if (m == M(DIV) && size == 1)
+            emit("{ const uint64_t s = %s; const uint64_t n = r[RAX] & 0xffffull; "
+                 "const int ok = s && (n / s) <= 0xffull; uint64_t q = 0, rem = 0; if (ok) { q = n / s; rem = n %% s; } "
+                 "if (ok) { r[RAX] = (r[RAX] & ~0xffffull) | q | (rem << 8); } else ", a.s);
+        else if (m == M(DIV) && size == 2)
+            emit("{ const uint64_t s = %s; const uint64_t n = ((r[RDX] & 0xffffull) << 16) | (r[RAX] & 0xffffull); "
+                 "const int ok = s && (n / s) <= 0xffffull; uint64_t q = 0, rem = 0; if (ok) { q = n / s; rem = n %% s; } "
+                 "if (ok) { r[RAX] = (r[RAX] & ~0xffffull) | (q & 0xffffull); r[RDX] = (r[RDX] & ~0xffffull) | (rem & 0xffffull); } else ", a.s);
+        else if (m == M(DIV) && size == 4)
             emit("{ const uint64_t s = %s; const uint64_t n = ((r[RDX] & 0xffffffffull) << 32) | (r[RAX] & 0xffffffffull); "
-                 "const int ok = s && (n >> 32) < s; uint64_t q = 0, rem = 0; if (ok) { q = n / s; rem = n %% s; } ", a.s);
+                 "const int ok = s && (n >> 32) < s; uint64_t q = 0, rem = 0; if (ok) { q = n / s; rem = n %% s; } "
+                 "if (ok) { r[RAX] = (uint32_t)q; r[RDX] = (uint32_t)rem; } else ", a.s);
         else if (m == M(DIV))
             emit("{ const uint64_t s = %s, hi = r[RDX], lo = r[RAX]; const int ok = s && hi < s; uint64_t q = 0, rem = 0; "
                  "if (ok && !hi) { q = lo / s; rem = lo %% s; } else if (ok) { const unsigned __int128 n = ((unsigned __int128)hi << 64) | lo; "
-                 "q = (uint64_t)(n / s); rem = (uint64_t)(n %% s); } ", a.s);
+                 "q = (uint64_t)(n / s); rem = (uint64_t)(n %% s); } "
+                 "if (ok) { r[RAX] = (uint64_t)q; r[RDX] = (uint64_t)rem; } else ", a.s);
+        else if (size == 1)
+            emit("{ const int64_t s = (int8_t)(%s); const int64_t n = (int16_t)(r[RAX] & 0xffffull); "
+                 "int ok = s && !(s == -1 && n == -32768); int64_t q = 0, rem = 0; if (ok) { q = n / s; rem = n %% s; ok = q == (int8_t)q; } "
+                 "if (ok) { r[RAX] = (r[RAX] & ~0xffffull) | ((uint64_t)q & 0xffull) | (((uint64_t)rem & 0xffull) << 8); } else ", a.s);
+        else if (size == 2)
+            emit("{ const int64_t s = (int16_t)(%s); const int64_t n = (int32_t)(((r[RDX] & 0xffffull) << 16) | (r[RAX] & 0xffffull)); "
+                 "int ok = s && !(s == -1 && n == INT32_MIN); int64_t q = 0, rem = 0; if (ok) { q = n / s; rem = n %% s; ok = q == (int16_t)q; } "
+                 "if (ok) { r[RAX] = (r[RAX] & ~0xffffull) | ((uint64_t)q & 0xffffull); r[RDX] = (r[RDX] & ~0xffffull) | ((uint64_t)rem & 0xffffull); } else ", a.s);
         else if (size == 4)
             emit("{ const int64_t s = (int32_t)(%s); const int64_t n = (int64_t)(((r[RDX] & 0xffffffffull) << 32) | (r[RAX] & 0xffffffffull)); "
-                 "int ok = s && !(s == -1 && n == INT64_MIN); int64_t q = 0, rem = 0; if (ok) { q = n / s; rem = n %% s; ok = q == (int32_t)q; } ", a.s);
+                 "int ok = s && !(s == -1 && n == INT64_MIN); int64_t q = 0, rem = 0; if (ok) { q = n / s; rem = n %% s; ok = q == (int32_t)q; } "
+                 "if (ok) { r[RAX] = (uint32_t)q; r[RDX] = (uint32_t)rem; } else ", a.s);
         else
             emit("{ const int64_t s = (int64_t)(%s); const uint64_t hi = r[RDX], lo = r[RAX]; int ok = s != 0; int64_t q = 0, rem = 0; "
                  "if (ok && hi == (uint64_t)((int64_t)lo >> 63)) { if (s == -1 && lo == 0x8000000000000000ull) ok = 0; "
                  "else { q = (int64_t)lo / s; rem = (int64_t)lo %% s; } } else if (ok && s != -1) { "
                  "const __int128 n = (__int128)(((unsigned __int128)hi << 64) | lo), qq = n / s; ok = qq == (int64_t)qq; "
-                 "q = (int64_t)qq; rem = (int64_t)(n %% s); } else ok = 0; ", a.s);
-        emit("if (ok) { r[RAX] = %s; r[RDX] = %s; } else ", size == 4 ? "(uint32_t)q" : "(uint64_t)q", size == 4 ? "(uint32_t)rem" : "(uint64_t)rem");
+                 "q = (int64_t)qq; rem = (int64_t)(n %% s); } else ok = 0; "
+                 "if (ok) { r[RAX] = (uint64_t)q; r[RDX] = (uint64_t)rem; } else ", a.s);
         emit_interp(off, in, 1);
         emit(" }\n");
         return 1;
@@ -1544,6 +1682,16 @@ static int translate_bits(uint64_t off, const BbInsn *in) {
     case M(RDTSC):
         emit("{ const uint64_t t = rc_tsc(); r[RAX] = (uint32_t)t; r[RDX] = t >> 32; }\n");
         return 1;
+    case M(RDTSCP):
+        emit("{ const uint64_t t = rc_tsc(); r[RAX] = (uint32_t)t; r[RDX] = t >> 32; r[RCX] = 0; }\n");
+        return 1;
+    case M(FNSTCW): {
+        Str ad;
+        int stack;
+        if (d->type != OP_MEM || !address(off, in, d, &ad, &stack)) return 0;
+        emit("%s(%s, 2, c->fcw);\n", st_fn(stack), ad.s);
+        return 1;
+    }
     default:
         return 0;
     }
@@ -2154,6 +2302,7 @@ static void generate(Function fn, uint64_t *stats) {
     uint32_t entry = live_in[0] | 1u << RSP; /* entry_rsp */
     for (size_t e = evs[count]; e < event_count; ++e) entry |= events[e].mask;
     emit("    const uint64_t B = rc->image_base;\n");
+    if (!snippet_mode && base) emit("    __builtin_assume((B & 4095) == 0);\n");
     emit("    uint64_t r[16];\n    BbVec xmm[16];\n   ");
     sync_copy(out, entry, 1);
     emit("\n    int fk = FK_CPU, fz = 8, fcf = 0;\n    uint64_t fa = 0, fb = 0, fr = 0, dn = 0;\n");

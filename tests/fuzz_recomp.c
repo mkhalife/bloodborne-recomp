@@ -244,6 +244,7 @@ int main(int argc, char **argv) {
             mn == ZYDIS_MNEMONIC_PUSHFQ || mn == ZYDIS_MNEMONIC_XGETBV) { ++skipped; continue; }
         x.defined_flags = 0x8d5;
         if (x.zi.cpu_flags) x.defined_flags &= ~(uint32_t)x.zi.cpu_flags->undefined;
+        if (mn == ZYDIS_MNEMONIC_CLD || mn == ZYDIS_MNEMONIC_STD) x.defined_flags |= F_DF;
         /* Shifts by cl: CF is undefined past the operand width; the count may also be 0. */
         if ((x.zi.mnemonic == ZYDIS_MNEMONIC_SHL || x.zi.mnemonic == ZYDIS_MNEMONIC_SHR || x.zi.mnemonic == ZYDIS_MNEMONIC_SAR) &&
             x.zo[1].type == ZYDIS_OPERAND_TYPE_REGISTER && x.zo[0].size < 32)
@@ -270,6 +271,24 @@ int main(int argc, char **argv) {
             ci->stack_top = SCRATCH_AT + SCRATCH;
             uses_rip = 0;
             if (!place_memory(&x, ci)) { placed = 0; break; }
+            if (mn == ZYDIS_MNEMONIC_CLD || mn == ZYDIS_MNEMONIC_STD) {
+                if (rnd() & 1) ci->flags |= F_DF;
+            }
+            const BbInsn *bi = &block->insn[0];
+            const int is_movs_stos =
+                mn == ZYDIS_MNEMONIC_MOVSB || mn == ZYDIS_MNEMONIC_MOVSW || mn == ZYDIS_MNEMONIC_MOVSQ ||
+                mn == ZYDIS_MNEMONIC_STOSB || mn == ZYDIS_MNEMONIC_STOSW || mn == ZYDIS_MNEMONIC_STOSD ||
+                mn == ZYDIS_MNEMONIC_STOSQ ||
+                (mn == ZYDIS_MNEMONIC_MOVSD &&
+                 !(bi->count && bi->op[0].type == OP_REG && bi->op[0].kind == RK_VEC) &&
+                 !(bi->count >= 2 && bi->op[1].type == OP_REG && bi->op[1].kind == RK_VEC));
+            if (is_movs_stos) {
+                if (rnd() & 1) ci->flags |= F_DF;
+                ci->r[RSI] = SCRATCH_AT + 0x4000 + (rnd() % 0x1000);
+                ci->r[RDI] = (rnd() & 1) ? (SCRATCH_AT + 0x4000 + (rnd() % 0x1000))
+                                         : (ci->r[RSI] + (uint64_t)((int64_t)(rnd() % 33) - 16));
+                ci->r[RCX] = (rnd() % 4 == 0) ? 0 : (rnd() % 48);
+            }
             if (uses_rip) {
                 for (int i = 0; i < RIP_SIZE; i += 8) { uint64_t v = rnd(); memcpy(rip_mem + i, &v, 8); }
             }
