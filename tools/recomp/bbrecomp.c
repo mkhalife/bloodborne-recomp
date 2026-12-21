@@ -33,6 +33,7 @@ typedef struct { uint32_t p_type, p_flags; uint64_t p_offset, p_vaddr, p_paddr, 
     p_align; } Elf64_Phdr;
 
 static uint64_t base; /* where the image is mapped here */
+static uint64_t image_end;
 typedef struct { uint64_t start, end; int writable; } Seg;
 static Seg segments[64];
 static int segment_count;
@@ -43,6 +44,7 @@ static int is_ro_offset(uint64_t off) {
 }
 
 static int tso_sync;
+static int direct_imports;
 static int func_ordered = 1;
 static uint64_t ordered_funcs, relaxed_funcs;
 static const char *ld_fn(int stack, int ro) {
@@ -81,6 +83,7 @@ static void map_image(const char *path) {
                           MAP_PRIVATE | MAP_ANON, -1, 0);
     if (image == MAP_FAILED) exit(1);
     base = (uint64_t)(uintptr_t)image;
+    image_end = end;
     segment_count = 0;
     for (int i = 0; i < eh->e_phnum; ++i) {
         const Elf64_Phdr *ph = (const Elf64_Phdr *)(data + eh->e_phoff + (uint64_t)i * eh->e_phentsize);
@@ -342,6 +345,78 @@ static int is_sync_import(const char *name) {
     return 0;
 }
 
+typedef enum {
+    DI_NONE, DI_LDIV, DI_WCSLEN, DI_WMEMCMP, DI_WCSCMP, DI_WCSCHR,
+    DI_I0_U8, DI_I0_U64, DI_I1_I32, DI_I1_U64, DI_I2_I32, DI_I2_U64, DI_I3_I32, DI_I3_U64,
+    DI_F1, DI_F2, DI_FSIN, DI_MODFF, DI_GNM_PS, DI_GNM_VS
+} DirectImportKind;
+
+static DirectImportKind direct_import_kind(const char *name) {
+    if (!name) return DI_NONE;
+    if (!strcmp(name, "ldiv")) return DI_LDIV;
+    if (!strcmp(name, "wcslen")) return DI_WCSLEN;
+    if (!strcmp(name, "wmemcmp")) return DI_WMEMCMP;
+    if (!strcmp(name, "wcscmp")) return DI_WCSCMP;
+    if (!strcmp(name, "wcschr")) return DI_WCSCHR;
+    if (!strcmp(name, "sceGnmIsUserPaEnabled")) return DI_I0_U8;
+    if (!strcmp(name, "pthread_self") || !strcmp(name, "scePthreadSelf") ||
+        !strcmp(name, "_Getpctype") || !strcmp(name, "_Getptolower") || !strcmp(name, "_Getptoupper")) return DI_I0_U64;
+    if (!strcmp(name, "pthread_mutex_lock") || !strcmp(name, "pthread_mutex_unlock") ||
+        !strcmp(name, "pthread_mutex_trylock") ||
+        !strcmp(name, "scePthreadMutexLock") || !strcmp(name, "scePthreadMutexUnlock") ||
+        !strcmp(name, "scePthreadMutexTrylock") ||
+        !strcmp(name, "scePthreadRwlockRdlock") || !strcmp(name, "scePthreadRwlockWrlock") ||
+        !strcmp(name, "scePthreadRwlockTryrdlock") || !strcmp(name, "scePthreadRwlockTrywrlock") ||
+        !strcmp(name, "scePthreadRwlockUnlock")) return DI_I1_I32;
+    if (!strcmp(name, "strlen")) return DI_I1_U64;
+    if (!strcmp(name, "strcmp")) return DI_I2_I32;
+    if (!strcmp(name, "strchr") || !strcmp(name, "strstr")) return DI_I2_U64;
+    if (!strcmp(name, "strncmp") || !strcmp(name, "memcmp")) return DI_I3_I32;
+    if (!strcmp(name, "memcpy") || !strcmp(name, "memset") || !strcmp(name, "memmove") ||
+        !strcmp(name, "wmemcpy") || !strcmp(name, "wmemset")) return DI_I3_U64;
+    if (!strcmp(name, "expf") || !strcmp(name, "exp2f") || !strcmp(name, "tanf") ||
+        !strcmp(name, "atanf") || !strcmp(name, "asinf") || !strcmp(name, "acosf")) return DI_F1;
+    if (!strcmp(name, "powf") || !strcmp(name, "fmodf") || !strcmp(name, "atan2f")) return DI_F2;
+    if (!strcmp(name, "_FSin")) return DI_FSIN;
+    if (!strcmp(name, "modff")) return DI_MODFF;
+    if (!strcmp(name, "sceGnmSetPsShader")) return DI_GNM_PS;
+    if (!strcmp(name, "sceGnmSetVsShader")) return DI_GNM_VS;
+    return DI_NONE;
+}
+
+static void emit_direct_import_body(DirectImportKind di) {
+    switch (di) {
+    case DI_WCSLEN:  emit("r[RAX] = rc_wcslen(r[RDI]);"); break;
+    case DI_WMEMCMP: emit("r[RAX] = (uint32_t)rc_wmemcmp(r[RDI], r[RSI], r[RDX]);"); break;
+    case DI_WCSCMP:  emit("r[RAX] = (uint32_t)rc_wcscmp(r[RDI], r[RSI]);"); break;
+    case DI_WCSCHR:  emit("r[RAX] = rc_wcschr(r[RDI], (uint32_t)r[RSI]);"); break;
+    case DI_I0_U8:   emit("r[RAX] = (uint32_t)((uint8_t (*)(void))(uintptr_t)fp)();"); break;
+    case DI_I0_U64:  emit("r[RAX] = ((uint64_t (*)(void))(uintptr_t)fp)();"); break;
+    case DI_I1_I32:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t))(uintptr_t)fp)(r[RDI]);"); break;
+    case DI_I1_U64:  emit("r[RAX] = ((uint64_t (*)(uint64_t))(uintptr_t)fp)(r[RDI]);"); break;
+    case DI_I2_I32:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint64_t))(uintptr_t)fp)(r[RDI], r[RSI]);"); break;
+    case DI_I2_U64:  emit("r[RAX] = ((uint64_t (*)(uint64_t, uint64_t))(uintptr_t)fp)(r[RDI], r[RSI]);"); break;
+    case DI_I3_I32:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint64_t, uint64_t))(uintptr_t)fp)(r[RDI], r[RSI], r[RDX]);"); break;
+    case DI_I3_U64:  emit("r[RAX] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t))(uintptr_t)fp)(r[RDI], r[RSI], r[RDX]);"); break;
+    case DI_F1:      emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float))(uintptr_t)fp)(xmm[0].f[0]); rc_vset(&xmm[0], rv, 16, 1);"); break;
+    case DI_F2:      emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, float))(uintptr_t)fp)(xmm[0].f[0], xmm[1].f[0]); rc_vset(&xmm[0], rv, 16, 1);"); break;
+    case DI_FSIN:    emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, uint32_t))(uintptr_t)fp)(xmm[0].f[0], (uint32_t)r[RDI]); rc_vset(&xmm[0], rv, 16, 1);"); break;
+    case DI_MODFF:   emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, uint64_t))(uintptr_t)fp)(xmm[0].f[0], r[RDI]); rc_vset(&xmm[0], rv, 16, 1);"); break;
+    case DI_GNM_PS:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint32_t, uint64_t))(uintptr_t)fp)(r[RDI], (uint32_t)r[RSI], r[RDX]);"); break;
+    case DI_GNM_VS:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t))(uintptr_t)fp)(r[RDI], (uint32_t)r[RSI], r[RDX], (uint32_t)r[RCX]);"); break;
+    default: break;
+    }
+}
+
+static uint64_t stub_got_offset(uint64_t stub) {
+    if (!base || stub + 6 > image_end) return 0;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)(base + stub);
+    if (p[0] != 0xff || p[1] != 0x25) return 0;
+    int32_t disp;
+    memcpy(&disp, p + 2, 4);
+    return stub + 6 + (uint64_t)(int64_t)disp;
+}
+
 /* A call of an import that never returns: nothing after it is this call's fall-through (a
  * function can end with one, data such as a jump table right after it). */
 static int no_return(uint64_t off, const BbInsn *in) {
@@ -360,11 +435,35 @@ static int falls_through(uint64_t off, const BbInsn *in) {
  * back at the entry (the return address on top), else code of this function elsewhere (a part the
  * compiler moved out, a shared block): the translator runs the rest, the function's return address
  * at entry_rsp (rc->bail). */
-static void jump(Range f, uint64_t t) {
+static void jump(Range f, uint64_t t, int unconditional) {
     if (t >= f.start && t < f.end) emit("goto L_%" PRIx64 ";", t);
     else if (is_recompiled(t))
         emit("{ extern RcFn d_%" PRIx64 "; " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; if (r[RSP] == entry_rsp) { if (d_%" PRIx64 ") d_%" PRIx64 "(c); else rc->tail(c); } else rc->bail(c, entry_rsp); return; }", t, t, t, t);
-    else emit("{ " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; if (r[RSP] == entry_rsp) rc->tail(c); else rc->bail(c, entry_rsp); return; }", t);
+    else {
+        const char *iname = unconditional ? import_name(t) : NULL;
+        const uint64_t got = (direct_imports && iname) ? stub_got_offset(t) : 0;
+        const DirectImportKind di = got ? direct_import_kind(iname) : DI_NONE;
+        if (di == DI_LDIV) {
+            emit("/* %s (direct tail) */ { const int64_t qa = (int64_t)r[RDI], qb = (int64_t)r[RSI]; "
+                 "if (__builtin_expect(r[RSP] == entry_rsp && qb != 0 && !(qa == INT64_MIN && qb == -1), 1)) { "
+                 "r[RAX] = (uint64_t)(qa / qb); r[RDX] = (uint64_t)(qa %% qb); "
+                 "const uint64_t ret = %s(r[RSP], 8); r[RSP] += 8; " SPILL " c->rip = ret; return; } "
+                 SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; "
+                 "if (r[RSP] == entry_rsp) rc->tail(c); else rc->bail(c, entry_rsp); return; }",
+                 iname, ld_fn(1, 0), t);
+        } else if (di != DI_NONE) {
+            emit("/* %s (direct tail) */ { const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
+                 "if (__builtin_expect(r[RSP] == entry_rsp && fp && (fp < B || fp >= B + 0x%" PRIx64 "ull), 1)) { ",
+                 iname, got, image_end);
+            emit_direct_import_body(di);
+            emit(" const uint64_t ret = %s(r[RSP], 8); r[RSP] += 8; " SPILL " c->rip = ret; return; } "
+                 SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; "
+                 "if (r[RSP] == entry_rsp) rc->tail(c); else rc->bail(c, entry_rsp); return; }",
+                 ld_fn(1, 0), t);
+        } else {
+            emit("{ " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; if (r[RSP] == entry_rsp) rc->tail(c); else rc->bail(c, entry_rsp); return; }", t);
+        }
+    }
 }
 
 /* The instruction in the interpreter: state spilled, flags in cpu->flags; an unexpected next rip
@@ -395,7 +494,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
     if (cc >= 0 && cc < 16) { /* jcc */
         if (d->type != OP_IMM) return 0;
         emit("if (" COND ") ", cc);
-        jump(f, off + (uint64_t)d->disp);
+        jump(f, off + (uint64_t)d->disp, 0);
         emit("\n");
         return 1;
     }
@@ -526,7 +625,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         return 1;
     case M(JMP):
         if (d->type == OP_IMM) {
-            jump(f, off + (uint64_t)d->disp);
+            jump(f, off + (uint64_t)d->disp, 1);
             emit("\n");
             return 1;
         }
@@ -546,8 +645,26 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
                      "ull); " RELOAD " fk = FK_CPU; }\n", t, t, st_fn(1), next, t, t, t, next);
                 return 1;
             }
+            const char *iname = import_name(t);
+            const uint64_t got = (direct_imports && iname) ? stub_got_offset(t) : 0;
+            const DirectImportKind di = got ? direct_import_kind(iname) : DI_NONE;
+            if (di != DI_NONE) {
+                emit("/* %s (direct) */ ", iname);
+                if (di == DI_LDIV) {
+                    emit("{ const int64_t qa = (int64_t)r[RDI], qb = (int64_t)r[RSI]; "
+                         "if (__builtin_expect(qb != 0 && !(qa == INT64_MIN && qb == -1), 1)) { "
+                         "r[RAX] = (uint64_t)(qa / qb); r[RDX] = (uint64_t)(qa %% qb); } else { "
+                         SPILL " rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64 "ull); " RELOAD_IF " } fk = FK_CPU; }\n", t, next);
+                    return 1;
+                }
+                emit("{ const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
+                     "if (__builtin_expect(fp && (fp < B || fp >= B + 0x%" PRIx64 "ull), 1)) { ", got, image_end);
+                emit_direct_import_body(di);
+                emit(" } else { " SPILL " rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64 "ull); " RELOAD_IF " } fk = FK_CPU; }\n", t, next);
+                return 1;
+            }
             b = str("B + 0x%" PRIx64 "ull", t);
-            if (import_name(t)) emit("/* %s */ ", import_name(t));
+            if (iname) emit("/* %s */ ", iname);
         } else if (!read_op(off, in, d, 8, &b)) {
             return 0;
         }
@@ -2197,6 +2314,12 @@ static void generate(Function fn, uint64_t *stats) {
             if (in->op[k].type == OP_REG && in->op[k].kind == RK_VEC && in->op[k].reg < 16) vused |= 1u << in->op[k].reg;
         const int m = in->mnemonic;
         if (!in->vex && (m == M(BLENDVPS) || m == M(BLENDVPD) || m == M(PBLENDVB))) vused |= 1;
+        if (direct_imports && (m == M(CALL) || m == M(JMP)) && in->op[0].type == OP_IMM) {
+            const uint64_t t = list[i].off + (uint64_t)in->op[0].disp;
+            const DirectImportKind di = direct_import_kind(import_name(t));
+            if (di == DI_F1 || di == DI_FSIN || di == DI_MODFF) vused |= 1u;
+            else if (di == DI_F2) vused |= 3u;
+        }
     }
     if (trace_points) { /* the trace reads the locals: all of them are kept */
         emit("#define RC_VOUT");
@@ -2406,6 +2529,10 @@ int main(int argc, char **argv) {
     bbcpu_run(&warm, 0); /* the interpreter's tables */
     trace_points = getenv("BB_RECOMP_TRACE") && getenv("BB_RECOMP_TRACE")[0] == '1';
     tso_sync = getenv("BB_RECOMP_TSO") && !strcmp(getenv("BB_RECOMP_TSO"), "sync");
+    {
+        const char *di_env = getenv("BB_RECOMP_DIRECT_IMPORTS");
+        direct_imports = !(di_env && di_env[0] == '0');
+    }
     if (getenv("BB_RECOMP_ANNOTATIONS") && *getenv("BB_RECOMP_ANNOTATIONS")) load_annotations(getenv("BB_RECOMP_ANNOTATIONS"));
     /* OFFSET... or @LIST (one offset a line). */
     size_t capacity = (size_t)argc;
@@ -2525,8 +2652,8 @@ int main(int argc, char **argv) {
     emit("};\n\n__attribute__((visibility(\"default\"))) const RcFunction *bb_recomp_init(const RcApi *api, size_t *count) {\n");
     emit("    rc = api;\n    *count = sizeof(table) / sizeof(table[0]);\n    return table;\n}\n");
     fclose(out);
-    printf("%zu functions (%llu ordered, %llu relaxed), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " indirect jumps left\n",
-           function_count, (unsigned long long)ordered_funcs, (unsigned long long)relaxed_funcs,
+    printf("%zu functions (%llu ordered, %llu relaxed; direct imports %s), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " indirect jumps left\n",
+           function_count, (unsigned long long)ordered_funcs, (unsigned long long)relaxed_funcs, direct_imports ? "on" : "off",
            stats[2], stats[0], stats[2] ? 100.0 * (double)stats[0] / (double)stats[2] : 0.0, files, tables_decoded, jumps_left);
     return 0;
 }
