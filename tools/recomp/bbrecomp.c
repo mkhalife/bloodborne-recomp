@@ -42,13 +42,25 @@ static int is_ro_offset(uint64_t off) {
     return 0;
 }
 
+static int tso_sync;
+static int func_ordered = 1;
+static uint64_t ordered_funcs, relaxed_funcs;
 static const char *ld_fn(int stack, int ro) {
     if (ro) return "rc_ld_ro";
+    if (!func_ordered) return "rc_ld_plain";
     return stack ? "rc_lds" : "rc_ld";
 }
-static const char *st_fn(int stack) { return stack ? "rc_sts" : "rc_st"; }
-static const char *vld_fn(int ro) { return ro ? "rc_vld_ro" : "rc_vld"; }
-static const char *vst_fn(void) { return "rc_vst"; }
+static const char *st_fn(int stack) {
+    if (!func_ordered) return "rc_st_plain";
+    return stack ? "rc_sts" : "rc_st";
+}
+static const char *vld_fn(int ro) {
+    if (ro) return "rc_vld_ro";
+    return func_ordered ? "rc_vld" : "rc_vld_plain";
+}
+static const char *vst_fn(void) {
+    return func_ordered ? "rc_vst" : "rc_vst_plain";
+}
 
 static void map_image(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -295,6 +307,41 @@ static int by_offset(const void *a, const void *b);
 static int is_recompiled(uint64_t t) {
     return recompiled && bsearch(&t, recompiled, function_count, sizeof(*recompiled), by_offset) != NULL;
 }
+static int contains_ci(const char *hay, const char *needle) {
+    if (!hay) return 0;
+    const size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i]) {
+            const char a = (p[i] >= 'A' && p[i] <= 'Z') ? (char)(p[i] + 32) : p[i];
+            if (a != needle[i]) break;
+            ++i;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+static int is_sync_annotation(const char *name) {
+    if (!name) return 0;
+    static const char *const keys[] = {
+        "mutex", "lock", "semaphore", "condition", "atomic", "signal", "spin",
+        "barrier", "queue", "deque", "job", "task", "thread", "worker", "async",
+        "fios", "glyph", "font", "scaleform", "heap", "alloc"
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
+        if (contains_ci(name, keys[i])) return 1;
+    return 0;
+}
+static int is_sync_import(const char *name) {
+    if (!name) return 0;
+    if (!strncmp(name, "pthread_mutex_", 14) || !strncmp(name, "pthread_cond_", 13) ||
+        !strncmp(name, "pthread_rwlock_", 15) || !strncmp(name, "scePthread", 10))
+        return 1;
+    if (!strncmp(name, "sceKernel", 9) && (strstr(name, "Sema") || strstr(name, "EventFlag")))
+        return 1;
+    return 0;
+}
+
 /* A call of an import that never returns: nothing after it is this call's fall-through (a
  * function can end with one, data such as a jump table right after it). */
 static int no_return(uint64_t off, const BbInsn *in) {
@@ -1975,6 +2022,25 @@ static void generate(Function fn, uint64_t *stats) {
     qsort(targets, target_count, sizeof(*targets), by_offset);
     emit("\n/* 0x%" PRIx64 ", %" PRIu64 " bytes, %zu instructions%s%s */\n", fn.offset, fn.size, count,
          annotation(fn.offset) ? ": " : "", annotation(fn.offset) ? annotation(fn.offset) : "");
+    /* Per-function ordering (BB_RECOMP_TSO=sync): full TSO in sync functions, Fios2, atomics, and
+     * functions calling sync imports; relaxed elsewhere (immutable .rodata is always plain). */
+    if (!snippet_mode && tso_sync) {
+        int ord = fn.offset >= 0x5600000ull || is_sync_annotation(annotation(fn.offset));
+        for (size_t i = 0; i < count && !ord; ++i) {
+            const BbInsn *in = &list[i].in;
+            if (in->lock || in->mnemonic == M(MFENCE) || in->mnemonic == M(PAUSE) ||
+                (in->mnemonic == M(XCHG) && (in->op[0].type == OP_MEM || in->op[1].type == OP_MEM))) {
+                ord = 1;
+            } else if ((in->mnemonic == M(CALL) || in->mnemonic == M(JMP)) && in->op[0].type == OP_IMM) {
+                const uint64_t t = list[i].off + (uint64_t)in->op[0].disp;
+                if (is_sync_import(import_name(t))) ord = 1;
+            }
+        }
+        func_ordered = ord;
+    } else {
+        func_ordered = 1;
+    }
+    if (!snippet_mode) { if (func_ordered) ++ordered_funcs; else ++relaxed_funcs; }
     /* Vector registers in locals: the ones the instructions name (non-VEX blendv reads xmm0). */
     vused = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -2190,6 +2256,7 @@ int main(int argc, char **argv) {
     static BbCpu warm;
     bbcpu_run(&warm, 0); /* the interpreter's tables */
     trace_points = getenv("BB_RECOMP_TRACE") && getenv("BB_RECOMP_TRACE")[0] == '1';
+    tso_sync = getenv("BB_RECOMP_TSO") && !strcmp(getenv("BB_RECOMP_TSO"), "sync");
     if (getenv("BB_RECOMP_ANNOTATIONS") && *getenv("BB_RECOMP_ANNOTATIONS")) load_annotations(getenv("BB_RECOMP_ANNOTATIONS"));
     /* OFFSET... or @LIST (one offset a line). */
     size_t capacity = (size_t)argc;
@@ -2309,7 +2376,8 @@ int main(int argc, char **argv) {
     emit("};\n\n__attribute__((visibility(\"default\"))) const RcFunction *bb_recomp_init(const RcApi *api, size_t *count) {\n");
     emit("    rc = api;\n    *count = sizeof(table) / sizeof(table[0]);\n    return table;\n}\n");
     fclose(out);
-    printf("%zu functions, %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " indirect jumps left\n",
-           function_count, stats[2], stats[0], stats[2] ? 100.0 * (double)stats[0] / (double)stats[2] : 0.0, files, tables_decoded, jumps_left);
+    printf("%zu functions (%llu ordered, %llu relaxed), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " indirect jumps left\n",
+           function_count, (unsigned long long)ordered_funcs, (unsigned long long)relaxed_funcs,
+           stats[2], stats[0], stats[2] ? 100.0 * (double)stats[0] / (double)stats[2] : 0.0, files, tables_decoded, jumps_left);
     return 0;
 }
