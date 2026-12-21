@@ -155,9 +155,9 @@ static void close_output(void) {
 #define SPILL "@S"
 #define RELOAD "@R"
 #define RELOAD_IF "@r"
-#define COND "rc_cond(%d, fk, fa, fb, fr, fz, fcf, c->flags)"
-#define FLAGS_OUT "c->flags = rc_flags(fk, fa, fb, fr, fz, fcf, c->flags); fk = FK_CPU;"
-#define FLAGS_NOW "rc_flags(fk, fa, fb, fr, fz, fcf, c->flags)"
+#define COND "rc_cond(%d, fk, fa, fb, fr, fz, fcf, fl)"
+#define FLAGS_OUT "c->flags = fl = rc_flags(fk, fa, fb, fr, fz, fcf, fl); fk = FK_CPU;"
+#define FLAGS_NOW "rc_flags(fk, fa, fb, fr, fz, fcf, fl)"
 
 typedef struct { char s[1024]; } Str;
 static Str str(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -469,7 +469,7 @@ static void jump(Range f, uint64_t t, int unconditional) {
 /* The instruction in the interpreter: state spilled, flags in cpu->flags; an unexpected next rip
  * dispatches. Also the slow path of translations (division faults). */
 static void emit_interp(uint64_t off, const BbInsn *in, int slow_path) {
-    emit("/* %s */ { " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; const uint64_t n = rc->step(c); %s"
+    emit("/* %s */ { " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; const uint64_t n = rc->step(c); %s fl = c->flags;"
          " if (n != B + 0x%" PRIx64 "ull) { dn = n; goto L_dispatch; } }",
          ZydisMnemonicGetString((ZydisMnemonic)in->mnemonic), off, slow_path ? RELOAD_IF : RELOAD, off + in->length);
 }
@@ -524,10 +524,10 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         emit("__atomic_thread_fence(__ATOMIC_SEQ_CST);\n");
         return 1;
     case M(CLD):
-        emit("c->flags &= ~(uint64_t)F_DF;\n");
+        emit("fl &= ~(uint64_t)F_DF; c->flags = fl;\n");
         return 1;
     case M(STD):
-        emit("c->flags |= F_DF;\n");
+        emit("fl |= F_DF; c->flags = fl;\n");
         return 1;
     case M(MOV):
         if (d->type == OP_REG && d->kind != RK_GPR) return 0;
@@ -642,7 +642,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
             if (is_recompiled(t)) {
                 emit("{ extern RcFn d_%" PRIx64 "; " SPILL " if (d_%" PRIx64 ") { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
                      "ull); c->rip = B + 0x%" PRIx64 "ull; d_%" PRIx64 "(c); } else rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64
-                     "ull); " RELOAD " fk = FK_CPU; }\n", t, t, st_fn(1), next, t, t, t, next);
+                     "ull); " RELOAD " fl = c->flags; fk = FK_CPU; }\n", t, t, st_fn(1), next, t, t, t, next);
                 return 1;
             }
             const char *iname = import_name(t);
@@ -654,13 +654,13 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
                     emit("{ const int64_t qa = (int64_t)r[RDI], qb = (int64_t)r[RSI]; "
                          "if (__builtin_expect(qb != 0 && !(qa == INT64_MIN && qb == -1), 1)) { "
                          "r[RAX] = (uint64_t)(qa / qb); r[RDX] = (uint64_t)(qa %% qb); } else { "
-                         SPILL " rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64 "ull); " RELOAD_IF " } fk = FK_CPU; }\n", t, next);
+                         SPILL " rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64 "ull); " RELOAD_IF " fl = c->flags; } fk = FK_CPU; }\n", t, next);
                     return 1;
                 }
                 emit("{ const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
                      "if (__builtin_expect(fp && (fp < B || fp >= B + 0x%" PRIx64 "ull), 1)) { ", got, image_end);
                 emit_direct_import_body(di);
-                emit(" } else { " SPILL " rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64 "ull); " RELOAD_IF " } fk = FK_CPU; }\n", t, next);
+                emit(" } else { " SPILL " rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64 "ull); " RELOAD_IF " fl = c->flags; } fk = FK_CPU; }\n", t, next);
                 return 1;
             }
             b = str("B + 0x%" PRIx64 "ull", t);
@@ -668,7 +668,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         } else if (!read_op(off, in, d, 8, &b)) {
             return 0;
         }
-        emit("{ const uint64_t t = %s; " SPILL " rc->call(c, t, B + 0x%" PRIx64 "ull); " RELOAD " fk = FK_CPU; }\n", b.s, next);
+        emit("{ const uint64_t t = %s; " SPILL " rc->call(c, t, B + 0x%" PRIx64 "ull); " RELOAD " fl = c->flags; fk = FK_CPU; }\n", b.s, next);
         return 1;
     }
     case M(RET): {
@@ -705,11 +705,11 @@ static int translate_string(const BbInsn *in) {
     const int repeat = in->rep || in->repne;
     if (!is_stos) {
         if (!repeat) {
-            emit("{ const int64_t step = (c->flags & F_DF) ? -%d : %d; "
+            emit("{ const int64_t step = (fl & F_DF) ? -%d : %d; "
                  "%s(r[RDI], %d, %s(r[RSI], %d)); r[RSI] += step; r[RDI] += step; }\n",
                  size, size, st_fn(0), size, ld_fn(0, 0), size);
         } else {
-            emit("{ const int64_t step = (c->flags & F_DF) ? -%d : %d; uint64_t cnt = r[RCX]; "
+            emit("{ const int64_t step = (fl & F_DF) ? -%d : %d; uint64_t cnt = r[RCX]; "
                  "if (step > 0 && cnt > 16 && cnt <= (1ull << 30)) { "
                  "const uint64_t sp = r[RSI], dp = r[RDI], bytes = cnt * %d; "
                  "if (dp + bytes <= sp || sp + bytes <= dp || dp <= sp) { "
@@ -724,18 +724,18 @@ static int translate_string(const BbInsn *in) {
         }
     } else {
         if (!repeat) {
-            emit("{ const int64_t step = (c->flags & F_DF) ? -%d : %d; "
+            emit("{ const int64_t step = (fl & F_DF) ? -%d : %d; "
                  "%s(r[RDI], %d, r[RAX]); r[RDI] += step; }\n",
                  size, size, st_fn(0), size);
         } else if (size == 1) {
-            emit("{ const int64_t step = (c->flags & F_DF) ? -1 : 1; uint64_t cnt = r[RCX]; "
+            emit("{ const int64_t step = (fl & F_DF) ? -1 : 1; uint64_t cnt = r[RCX]; "
                  "if (step > 0 && cnt > 16) { %s"
                  "memset((void *)r[RDI], (int)(r[RAX] & 0xff), cnt); "
                  "r[RDI] += cnt; r[RCX] = 0; cnt = 0; } "
                  "if (cnt) { while (cnt) { %s(r[RDI], 1, r[RAX]); r[RDI] += step; --cnt; } r[RCX] = 0; } }\n",
                  func_ordered ? "bb_fence_store(); " : "", st_fn(0));
         } else {
-            emit("{ const int64_t step = (c->flags & F_DF) ? -%d : %d; uint64_t cnt = r[RCX]; "
+            emit("{ const int64_t step = (fl & F_DF) ? -%d : %d; uint64_t cnt = r[RCX]; "
                  "if (cnt) { while (cnt) { %s(r[RDI], %d, r[RAX]); r[RDI] += step; --cnt; } r[RCX] = 0; } }\n",
                  size, size, st_fn(0), size);
         }
@@ -993,7 +993,7 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
     case M(UCOMISD): case M(VUCOMISD): {
         const int dbl = m == M(COMISD) || m == M(VCOMISD) || m == M(UCOMISD) || m == M(VUCOMISD);
         if (!vread(off, in, &in->op[0], &a) || !vread(off, in, &in->op[1], &b)) return 0;
-        emit("{ const BbVec a = %s, b = %s; c->flags = rc_comis(c->flags, a.%s[0], b.%s[0]); fk = FK_CPU; }\n", a.s, b.s,
+        emit("{ const BbVec a = %s, b = %s; fl = rc_comis(fl, a.%s[0], b.%s[0]); fk = FK_CPU; }\n", a.s, b.s,
              dbl ? "fd" : "f", dbl ? "fd" : "f");
         return 1;
     }
@@ -1295,7 +1295,7 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
         if (!vread(off, in, &in->op[0], &a) || !vread(off, in, &in->op[1], &b)) return 0;
         const uint64_t lane = m == M(VTESTPS) ? UINT64_C(0x8000000080000000) : ~UINT64_C(0);
         emit("{ const BbVec a = %s, b = %s; uint64_t and_ = 0, andn = 0; for (int i = 0; i < %d; ++i) { and_ |= a.q[i] & b.q[i] & 0x%" PRIx64 "ull; "
-             "andn |= ~a.q[i] & b.q[i] & 0x%" PRIx64 "ull; } c->flags = (" FLAGS_NOW " & ~(uint64_t)F_ARITH) | (and_ ? 0 : F_ZF) | (andn ? 0 : F_CF); "
+             "andn |= ~a.q[i] & b.q[i] & 0x%" PRIx64 "ull; } fl = (" FLAGS_NOW " & ~(uint64_t)F_ARITH) | (and_ ? 0 : F_ZF) | (andn ? 0 : F_CF); "
              "fk = FK_CPU; }\n", a.s, b.s, w / 8, lane, lane);
         return 1;
     }
@@ -1491,7 +1491,7 @@ static int translate_extra(uint64_t off, const BbInsn *in) {
         }
         const char *op = m == M(ADC) ? "+" : "-";
         emit("const uint64_t b = %s; const uint64_t v = (a %s b %s cy) & 0x%" PRIx64 "ull; "
-             "c->flags = rc_carry_flags(rc_flags(fk, fa, fb, fr, fz, fcf, c->flags), %d, a, b, cy, v, %d); fk = FK_CPU; ",
+             "fl = rc_carry_flags(rc_flags(fk, fa, fb, fr, fz, fcf, fl), %d, a, b, cy, v, %d); fk = FK_CPU; ",
              b.s, op, op, mask(size), m == M(SBB), size);
         if (d->type == OP_MEM) emit("%s(ea, %d, v);", st_fn(stack), size);
         else {
@@ -1516,7 +1516,7 @@ static int translate_extra(uint64_t off, const BbInsn *in) {
         } else {
             return 0;
         }
-        emit("const uint64_t bm = 1ull << bit; c->flags = (rc_flags(fk, fa, fb, fr, fz, fcf, c->flags) & ~(uint64_t)F_CF) | "
+        emit("const uint64_t bm = 1ull << bit; fl = (rc_flags(fk, fa, fb, fr, fz, fcf, fl) & ~(uint64_t)F_CF) | "
              "((a & bm) ? F_CF : 0); fk = FK_CPU; ");
         if (m != M(BT)) {
             emit("const uint64_t v = %s; ", calc);
@@ -1547,7 +1547,7 @@ static int translate_extra(uint64_t off, const BbInsn *in) {
         else if (m == M(SHR)) emit("const uint64_t v = n >= %d ? 0 : a >> n; ", bits);
         else emit("const uint64_t v = (uint64_t)((int64_t)(%s)a >> (n >= %d ? %d : n)) & 0x%" PRIx64 "ull; ", sext[size], bits,
                   bits - 1, mask(size));
-        emit("c->flags = rc_shift_flags(rc_flags(fk, fa, fb, fr, fz, fcf, c->flags), %d, %s, n, v, %d); fk = FK_CPU; ",
+        emit("fl = rc_shift_flags(rc_flags(fk, fa, fb, fr, fz, fcf, fl), %d, %s, n, v, %d); fk = FK_CPU; ",
              m == M(SHL) ? 0 : m == M(SHR) ? 1 : 2, m == M(SAR) ? str("(uint64_t)(int64_t)(%s)a", sext[size]).s : "a", size);
         if (d->type == OP_MEM) emit("%s(ea, %d, v);", st_fn(stack), size);
         else {
@@ -1595,7 +1595,7 @@ static int translate_shift_mul(uint64_t off, const BbInsn *in) {
         else if (m == M(SHR)) emit("const uint64_t v = %s; ", count >= (unsigned)bits ? "0" : str("a >> %u", count).s);
         else emit("const uint64_t v = (uint64_t)((int64_t)(%s)a >> %u) & 0x%" PRIx64 "ull; ", sext[size],
                   count >= (unsigned)bits ? (unsigned)bits - 1 : count, mask(size));
-        emit("c->flags = rc_shift_flags(rc_flags(fk, fa, fb, fr, fz, fcf, c->flags), %d, %s, %u, v, %d); fk = FK_CPU; ",
+        emit("fl = rc_shift_flags(rc_flags(fk, fa, fb, fr, fz, fcf, fl), %d, %s, %u, v, %d); fk = FK_CPU; ",
              m == M(SHL) ? 0 : m == M(SHR) ? 1 : 2, m == M(SAR) ? str("(uint64_t)(int64_t)(%s)a", sext[size]).s : "a", count, size);
         if (d->type == OP_MEM) emit("%s(ea, %d, v);", st_fn(stack), size);
         else {
@@ -1619,7 +1619,7 @@ static int translate_shift_mul(uint64_t off, const BbInsn *in) {
         if (!write_op(off, in, d, "v", &w)) return 0;
         emit("{ const __int128 full = (__int128)(int64_t)(%s)(%s) * %s; const uint64_t v = (uint64_t)full & 0x%" PRIx64 "ull; "
              "const int ov = (__int128)(int64_t)(%s)v != full; "
-             "c->flags = rc_szp((rc_flags(fk, fa, fb, fr, fz, fcf, c->flags) & ~(uint64_t)(F_CF | F_OF)) | (ov ? F_CF | F_OF : 0), v, %d); "
+             "fl = rc_szp((rc_flags(fk, fa, fb, fr, fz, fcf, fl) & ~(uint64_t)(F_CF | F_OF)) | (ov ? F_CF | F_OF : 0), v, %d); "
              "fk = FK_CPU; %s }\n", sext[size], x.s, y.s, mask(size), sext[size], size, w.s);
         return 1;
     }
@@ -1656,12 +1656,12 @@ static int translate_bits(uint64_t off, const BbInsn *in) {
             return 0;
         emit("{ const uint64_t a = %s; const uint64_t f = " FLAGS_NOW "; ", a.s);
         if (m == M(BSF) || m == M(BSR))
-            emit("if (!a) c->flags = f | F_ZF; else { const uint64_t v = %s; c->flags = f & ~(uint64_t)F_ZF; %s } ",
+            emit("if (!a) fl = f | F_ZF; else { const uint64_t v = %s; fl = f & ~(uint64_t)F_ZF; %s } ",
                  m == M(BSF) ? "(uint64_t)__builtin_ctzll(a)" : "(uint64_t)(63 - __builtin_clzll(a))", w.s);
         else if (m == M(POPCNT))
-            emit("const uint64_t v = (uint64_t)__builtin_popcountll(a); c->flags = (f & ~(uint64_t)F_ARITH) | (a ? 0 : F_ZF); %s ", w.s);
+            emit("const uint64_t v = (uint64_t)__builtin_popcountll(a); fl = (f & ~(uint64_t)F_ARITH) | (a ? 0 : F_ZF); %s ", w.s);
         else
-            emit("const uint64_t v = !a ? %d : %s; c->flags = (f & ~(uint64_t)(F_CF | F_ZF)) | (!a ? F_CF : 0) | (!v ? F_ZF : 0); %s ",
+            emit("const uint64_t v = !a ? %d : %s; fl = (f & ~(uint64_t)(F_CF | F_ZF)) | (!a ? F_CF : 0) | (!v ? F_ZF : 0); %s ",
                  bits, m == M(TZCNT) ? "(uint64_t)__builtin_ctzll(a)" : str("(uint64_t)(__builtin_clzll(a) - %d)", 64 - bits).s, w.s);
         emit("fk = FK_CPU; }\n");
         return 1;
@@ -1678,7 +1678,7 @@ static int translate_bits(uint64_t off, const BbInsn *in) {
         else if (m == M(BLSR)) emit("const uint64_t v = s & (s - 1) & 0x%" PRIx64 "ull; if (!s) f |= F_CF; ", mk);
         else if (m == M(BLSI)) emit("const uint64_t v = s & (0 - s) & 0x%" PRIx64 "ull; if (s) f |= F_CF; ", mk);
         else emit("const uint64_t v = (s ^ (s - 1)) & 0x%" PRIx64 "ull; if (!s) f |= F_CF; ", mk);
-        emit("if (!v) f |= F_ZF; if (v & 0x%" PRIx64 "ull) f |= F_SF; c->flags = f; fk = FK_CPU; %s }\n", mk ^ (mk >> 1), w.s);
+        emit("if (!v) f |= F_ZF; if (v & 0x%" PRIx64 "ull) f |= F_SF; fl = f; fk = FK_CPU; %s }\n", mk ^ (mk >> 1), w.s);
         return 1;
     }
     case M(MUL): case M(IMUL): { /* one operand: rdx:rax = rax * it (two and three: translate_shift_mul) */
@@ -1698,7 +1698,7 @@ static int translate_bits(uint64_t off, const BbInsn *in) {
         if (size == 1) emit("r[RAX] = (r[RAX] & ~0xffffull) | lo | (hi << 8); ");
         else if (size == 2) emit("r[RAX] = (r[RAX] & ~0xffffull) | lo; r[RDX] = (r[RDX] & ~0xffffull) | hi; ");
         else emit("r[RAX] = lo; r[RDX] = hi; ");
-        emit("c->flags = (" FLAGS_NOW " & ~(uint64_t)(F_CF | F_OF)) | (ov ? F_CF | F_OF : 0); fk = FK_CPU; }\n");
+        emit("fl = (" FLAGS_NOW " & ~(uint64_t)(F_CF | F_OF)) | (ov ? F_CF | F_OF : 0); fk = FK_CPU; }\n");
         return 1;
     }
     case M(DIV): case M(IDIV): { /* 8, 16, 32 and 64 bits; a zero divisor or a quotient too wide: the interpreter */
@@ -1757,11 +1757,11 @@ static int translate_bits(uint64_t off, const BbInsn *in) {
         emit("{ const unsigned n = %s; if (n) { %s const unsigned k = n %% %d; ", n.s, load.s, bits);
         if (m == M(ROL))
             emit("const uint64_t v = k ? ((a << k) | (a >> (%d - k))) & 0x%" PRIx64 "ull : a; const int cf = (int)(v & 1); "
-                 "c->flags = (" FLAGS_NOW " & ~(uint64_t)(F_CF | F_OF)) | (cf ? F_CF : 0) | ((((v & 0x%" PRIx64 "ull) != 0) != cf) ? F_OF : 0); ",
+                 "fl = (" FLAGS_NOW " & ~(uint64_t)(F_CF | F_OF)) | (cf ? F_CF : 0) | ((((v & 0x%" PRIx64 "ull) != 0) != cf) ? F_OF : 0); ",
                  bits, mk, sign);
         else
             emit("const uint64_t v = k ? ((a >> k) | (a << (%d - k))) & 0x%" PRIx64 "ull : a; const int msb = (v & 0x%" PRIx64 "ull) != 0, "
-                 "msb2 = (v & 0x%" PRIx64 "ull) != 0; c->flags = (" FLAGS_NOW " & ~(uint64_t)(F_CF | F_OF)) | (msb ? F_CF : 0) | (msb != msb2 ? F_OF : 0); ",
+                 "msb2 = (v & 0x%" PRIx64 "ull) != 0; fl = (" FLAGS_NOW " & ~(uint64_t)(F_CF | F_OF)) | (msb ? F_CF : 0) | (msb != msb2 ? F_OF : 0); ",
                  bits, mk, sign, sign >> 1);
         emit("fk = FK_CPU; %s } }\n", put.s);
         return 1;
@@ -2335,7 +2335,7 @@ static void generate(Function fn, uint64_t *stats) {
         const Insn *x = &list[i];
         starts[i] = ftell(out) - body;
         if (bsearch(&x->off, targets, target_count, sizeof(*targets), by_offset)) emit("L_%" PRIx64 ": ", x->off);
-        if (trace_points) emit("RC_VOUT rc->trace(0x%" PRIx64 ", r, c); ", x->off);
+        if (trace_points) emit("RC_VOUT c->flags = fl; rc->trace(0x%" PRIx64 ", r, c); ", x->off);
         ++stats[2];
         const long mark = ftell(out);
         if (translate(f, x->off, &x->in, stats)) {
@@ -2428,9 +2428,9 @@ static void generate(Function fn, uint64_t *stats) {
     if (!snippet_mode && base) emit("    __builtin_assume((B & 4095) == 0);\n");
     emit("    uint64_t r[16];\n    BbVec xmm[16];\n   ");
     sync_copy(out, entry, 1);
-    emit("\n    int fk = FK_CPU, fz = 8, fcf = 0;\n    uint64_t fa = 0, fb = 0, fr = 0, dn = 0;\n");
+    emit("\n    int fk = FK_CPU, fz = 8, fcf = 0;\n    uint64_t fa = 0, fb = 0, fr = 0, dn = 0, fl = c->flags;\n");
     emit("    const uint64_t entry_rsp = r[RSP];\n");
-    emit("    (void)fa; (void)fb; (void)fr; (void)fz; (void)fcf; (void)entry_rsp; (void)dn;\n");
+    emit("    (void)fa; (void)fb; (void)fr; (void)fz; (void)fcf; (void)entry_rsp; (void)dn; (void)fl;\n");
     /* The text with the copies: the masks of the markers in order. */
     size_t markers = 0;
     for (size_t e = 0; e < evs[count]; ++e)
