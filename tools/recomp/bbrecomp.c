@@ -449,7 +449,7 @@ static void jump(Range f, uint64_t t, int unconditional) {
                  "r[RAX] = (uint64_t)(qa / qb); r[RDX] = (uint64_t)(qa %% qb); "
                  "const uint64_t ret = %s(r[RSP], 8); r[RSP] += 8; " SPILL " c->rip = ret; return; } "
                  SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; "
-                 "if (r[RSP] == entry_rsp) rc->tail(c); else rc->bail(c, entry_rsp); return; }",
+                 "if (__builtin_expect(r[RSP] == entry_rsp, 1)) rc->tail(c); else rc->bail(c, entry_rsp); return; }",
                  iname, ld_fn(1, 0), t);
         } else if (di != DI_NONE) {
             emit("/* %s (direct tail) */ { const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
@@ -458,10 +458,10 @@ static void jump(Range f, uint64_t t, int unconditional) {
             emit_direct_import_body(di);
             emit(" const uint64_t ret = %s(r[RSP], 8); r[RSP] += 8; " SPILL " c->rip = ret; return; } "
                  SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; "
-                 "if (r[RSP] == entry_rsp) rc->tail(c); else rc->bail(c, entry_rsp); return; }",
+                 "if (__builtin_expect(r[RSP] == entry_rsp, 1)) rc->tail(c); else rc->bail(c, entry_rsp); return; }",
                  ld_fn(1, 0), t);
         } else {
-            emit("{ " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; if (r[RSP] == entry_rsp) rc->tail(c); else rc->bail(c, entry_rsp); return; }", t);
+            emit("{ " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; if (__builtin_expect(r[RSP] == entry_rsp, 1)) rc->tail(c); else rc->bail(c, entry_rsp); return; }", t);
         }
     }
 }
@@ -470,7 +470,7 @@ static void jump(Range f, uint64_t t, int unconditional) {
  * dispatches. Also the slow path of translations (division faults). */
 static void emit_interp(uint64_t off, const BbInsn *in, int slow_path) {
     emit("/* %s */ { " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; const uint64_t n = rc->step(c); %s fl = c->flags;"
-         " if (n != B + 0x%" PRIx64 "ull) { dn = n; goto L_dispatch; } }",
+         " if (__builtin_expect(n != B + 0x%" PRIx64 "ull, 0)) { dn = n; goto L_dispatch; } }",
          ZydisMnemonicGetString((ZydisMnemonic)in->mnemonic), off, slow_path ? RELOAD_IF : RELOAD, off + in->length);
 }
 
@@ -640,7 +640,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
             const uint64_t t = off + (uint64_t)d->disp;
             if (annotation(t)) emit("/* %s */ ", annotation(t));
             if (is_recompiled(t)) {
-                emit("{ extern RcFn d_%" PRIx64 "; " SPILL " if (d_%" PRIx64 ") { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
+                emit("{ extern RcFn d_%" PRIx64 "; " SPILL " if (__builtin_expect(d_%" PRIx64 " != 0, 1)) { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
                      "ull); c->rip = B + 0x%" PRIx64 "ull; d_%" PRIx64 "(c); } else rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64
                      "ull); " RELOAD " fl = c->flags; fk = FK_CPU; }\n", t, t, st_fn(1), next, t, t, t, next);
                 return 1;
