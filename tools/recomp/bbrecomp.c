@@ -33,6 +33,22 @@ typedef struct { uint32_t p_type, p_flags; uint64_t p_offset, p_vaddr, p_paddr, 
     p_align; } Elf64_Phdr;
 
 static uint64_t base; /* where the image is mapped here */
+typedef struct { uint64_t start, end; int writable; } Seg;
+static Seg segments[64];
+static int segment_count;
+static int is_ro_offset(uint64_t off) {
+    for (int i = 0; i < segment_count; ++i)
+        if (off >= segments[i].start && off < segments[i].end) return !segments[i].writable;
+    return 0;
+}
+
+static const char *ld_fn(int stack, int ro) {
+    if (ro) return "rc_ld_ro";
+    return stack ? "rc_lds" : "rc_ld";
+}
+static const char *st_fn(int stack) { return stack ? "rc_sts" : "rc_st"; }
+static const char *vld_fn(int ro) { return ro ? "rc_vld_ro" : "rc_vld"; }
+static const char *vst_fn(void) { return "rc_vst"; }
 
 static void map_image(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -53,10 +69,12 @@ static void map_image(const char *path) {
                           MAP_PRIVATE | MAP_ANON, -1, 0);
     if (image == MAP_FAILED) exit(1);
     base = (uint64_t)(uintptr_t)image;
+    segment_count = 0;
     for (int i = 0; i < eh->e_phnum; ++i) {
         const Elf64_Phdr *ph = (const Elf64_Phdr *)(data + eh->e_phoff + (uint64_t)i * eh->e_phentsize);
         if (ph->p_type != 1) continue;
         memcpy(image + ph->p_vaddr, data + ph->p_offset, ph->p_filesz);
+        if (segment_count < 64) segments[segment_count++] = (Seg){ph->p_vaddr, ph->p_vaddr + ph->p_memsz, !!(ph->p_flags & 2)};
         if (ph->p_flags & 1) bbcpu_add_guest_code(base + ph->p_vaddr, ph->p_memsz);
     }
     free(data);
@@ -174,7 +192,8 @@ static int read_op(uint64_t off, const BbInsn *in, const BbOp *op, int size, Str
         Str a;
         int stack;
         if (!address(off, in, op, &a, &stack)) return 0;
-        *v = str("%s(%s, %d)", stack ? "rc_lds" : "rc_ld", a.s, op->size);
+        const int ro = op->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)op->disp);
+        *v = str("%s(%s, %d)", ld_fn(stack, ro), a.s, op->size);
         return 1;
     }
     return 0;
@@ -198,7 +217,7 @@ static int write_op(uint64_t off, const BbInsn *in, const BbOp *op, const char *
         Str a;
         int stack;
         if (!address(off, in, op, &a, &stack)) return 0;
-        *s = str("%s(%s, %d, (%s));", stack ? "rc_sts" : "rc_st", a.s, op->size, v);
+        *s = str("%s(%s, %d, (%s));", st_fn(stack), a.s, op->size, v);
         return 1;
     }
     return 0;
@@ -389,7 +408,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         int stack = 0;
         if (d->type == OP_MEM) { /* read-modify-write: the address once */
             if (!address(off, in, d, &da, &stack)) return 0;
-            emit("const uint64_t ea = %s; const uint64_t a = %s(ea, %d); ", da.s, stack ? "rc_lds" : "rc_ld", size);
+            emit("const uint64_t ea = %s; const uint64_t a = %s(ea, %d); ", da.s, ld_fn(stack, 0), size);
         } else {
             if (!read_op(off, in, d, size, &a)) return 0;
             emit("const uint64_t a = %s; ", a.s);
@@ -397,7 +416,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         emit("const uint64_t b = %s; const uint64_t v = (a %s b) & 0x%" PRIx64 "ull; ", b.s, op, mask(size));
         emit("fk = %s; fa = a; fb = b; fr = v; fz = %d; ", kind == 1 ? "FK_ADD" : kind == 2 ? "FK_SUB" : "FK_LOGIC", size);
         if (m != M(CMP) && m != M(TEST)) {
-            if (d->type == OP_MEM) emit("%s(ea, %d, v);", stack ? "rc_sts" : "rc_st", size);
+            if (d->type == OP_MEM) emit("%s(ea, %d, v);", st_fn(stack), size);
             else {
                 if (!write_op(off, in, d, "v", &w)) return 0;
                 emit("%s", w.s);
@@ -413,7 +432,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         int stack = 0;
         if (d->type == OP_MEM) {
             if (!address(off, in, d, &da, &stack)) return 0;
-            emit("const uint64_t ea = %s; const uint64_t a = %s(ea, %d); ", da.s, stack ? "rc_lds" : "rc_ld", size);
+            emit("const uint64_t ea = %s; const uint64_t a = %s(ea, %d); ", da.s, ld_fn(stack, 0), size);
         } else if (gpr(d)) {
             if (!read_op(off, in, d, size, &a)) return 0;
             emit("const uint64_t a = %s; ", a.s);
@@ -424,7 +443,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         emit("const uint64_t v = (%s) & 0x%" PRIx64 "ull; ", calc, mask(size));
         if (m == M(INC) || m == M(DEC)) emit("fcf = " COND "; fk = %s; fa = a; fb = 1; fr = v; fz = %d; ", 2, m == M(INC) ? "FK_INC" : "FK_DEC", size);
         if (m == M(NEG)) emit("fk = FK_SUB; fa = 0; fb = a; fr = v; fz = %d; ", size);
-        if (d->type == OP_MEM) emit("%s(ea, %d, v);", stack ? "rc_sts" : "rc_st", size);
+        if (d->type == OP_MEM) emit("%s(ea, %d, v);", st_fn(stack), size);
         else {
             if (!write_op(off, in, d, "v", &w)) return 0;
             emit("%s", w.s);
@@ -437,14 +456,14 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         if (d->type == OP_REG && d->kind != RK_GPR) return 0;
         if (!read_op(off, in, d, 8, &b)) return 0;
         if (d->type == OP_IMM) b = str("0x%" PRIx64 "ull", (uint64_t)d->disp);
-        emit("{ const uint64_t v = %s; r[RSP] -= 8; rc_sts(r[RSP], 8, v); }\n", b.s);
+        emit("{ const uint64_t v = %s; r[RSP] -= 8; %s(r[RSP], 8, v); }\n", b.s, st_fn(1));
         return 1;
     case M(POP):
         if (!gpr(d) || d->size != 8) return 0;
-        emit("{ const uint64_t v = rc_lds(r[RSP], 8); r[RSP] += 8; r[%d] = v; }\n", d->reg);
+        emit("{ const uint64_t v = %s(r[RSP], 8); r[RSP] += 8; r[%d] = v; }\n", ld_fn(1, 0), d->reg);
         return 1;
     case M(LEAVE):
-        emit("r[RSP] = r[RBP]; r[RBP] = rc_lds(r[RSP], 8); r[RSP] += 8;\n");
+        emit("r[RSP] = r[RBP]; r[RBP] = %s(r[RSP], 8); r[RSP] += 8;\n", ld_fn(1, 0));
         return 1;
     case M(JMP):
         if (d->type == OP_IMM) {
@@ -463,9 +482,9 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
             const uint64_t t = off + (uint64_t)d->disp;
             if (annotation(t)) emit("/* %s */ ", annotation(t));
             if (is_recompiled(t)) {
-                emit("{ extern RcFn d_%" PRIx64 "; " SPILL " if (d_%" PRIx64 ") { c->r[RSP] -= 8; rc_st(c->r[RSP], 8, B + 0x%" PRIx64
+                emit("{ extern RcFn d_%" PRIx64 "; " SPILL " if (d_%" PRIx64 ") { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
                      "ull); c->rip = B + 0x%" PRIx64 "ull; d_%" PRIx64 "(c); } else rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64
-                     "ull); " RELOAD " fk = FK_CPU; }\n", t, t, next, t, t, t, next);
+                     "ull); " RELOAD " fk = FK_CPU; }\n", t, t, st_fn(1), next, t, t, t, next);
                 return 1;
             }
             b = str("B + 0x%" PRIx64 "ull", t);
@@ -478,7 +497,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
     }
     case M(RET): {
         const uint64_t pop = 8 + (in->count && d->type == OP_IMM ? (uint64_t)d->disp : 0);
-        emit("{ const uint64_t t = rc_lds(r[RSP], 8); r[RSP] += %" PRIu64 "; " SPILL " c->rip = t; return; }\n", pop);
+        emit("{ const uint64_t t = %s(r[RSP], 8); r[RSP] += %" PRIu64 "; " SPILL " c->rip = t; return; }\n", ld_fn(1, 0), pop);
         return 1;
     }
     default:
@@ -509,7 +528,8 @@ static int vread(uint64_t off, const BbInsn *in, const BbOp *op, Str *v) {
         Str a;
         int stack;
         if (!address(off, in, op, &a, &stack)) return 0;
-        *v = str("rc_vld(%s, %d)", a.s, op->size);
+        const int ro = op->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)op->disp);
+        *v = str("%s(%s, %d)", vld_fn(ro), a.s, op->size);
         return 1;
     }
     if (gpr(op)) {
@@ -528,7 +548,7 @@ static int vwrite(uint64_t off, const BbInsn *in, const BbOp *op, const char *v,
         Str a;
         int stack;
         if (!address(off, in, op, &a, &stack)) return 0;
-        *s = str("rc_vst(%s, %d, %s);", a.s, op->size, v);
+        *s = str("%s(%s, %d, %s);", vst_fn(), a.s, op->size, v);
         return 1;
     }
     return 0;
@@ -583,7 +603,7 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
             Str ad;
             int stack;
             if (!vread(off, in, &in->op[in->count - 1], &a) || !address(off, in, d, &ad, &stack)) return 0;
-            emit("rc_vst(%s, %d, %s);\n", ad.s, bytes, a.s);
+            emit("%s(%s, %d, %s);\n", vst_fn(), ad.s, bytes, a.s);
             return 1;
         }
         if (!vreg(d)) return 0;
@@ -598,8 +618,9 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
             Str ad;
             int stack;
             if (!address(off, in, src, &ad, &stack)) return 0;
-            if (in->vex) emit("rc_vset(&xmm[%d], rc_vld(%s, %d), 16, 1);\n", d->reg, ad.s, bytes);
-            else emit("{ const BbVec rr = rc_vld(%s, %d); memcpy(xmm[%d].b, rr.b, 16); }\n", ad.s, bytes, d->reg);
+            const int ro = src->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)src->disp);
+            if (in->vex) emit("rc_vset(&xmm[%d], %s(%s, %d), 16, 1);\n", d->reg, vld_fn(ro), ad.s, bytes);
+            else emit("{ const BbVec rr = %s(%s, %d); memcpy(xmm[%d].b, rr.b, 16); }\n", vld_fn(ro), ad.s, bytes, d->reg);
             return 1;
         }
         if (!vreg(src)) return 0;
@@ -742,7 +763,7 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
             Str ad;
             int stack;
             if (!address(off, in, d, &ad, &stack)) return 0;
-            emit("rc_vst(%s, %d, %s);\n", ad.s, bytes, a.s);
+            emit("%s(%s, %d, %s);\n", vst_fn(), ad.s, bytes, a.s);
             return 1;
         }
         Str wr;
@@ -953,12 +974,15 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
         int stack;
         if (d->type == OP_MEM) {
             if (!vread(off, in, &in->op[1], &a) || !address(off, in, d, &ad, &stack)) return 0;
-            emit("{ const BbVec x = %s; rc_st(%s, 8, x.q[%d]); }\n", a.s, ad.s, high);
+            emit("{ const BbVec x = %s; %s(%s, 8, x.q[%d]); }\n", a.s, st_fn(stack), ad.s, high);
             return 1;
         }
         if (!vreg(d) || last->type != OP_MEM || !vread(off, in, in->count == 3 ? &in->op[1] : d, &a) ||
             !address(off, in, last, &ad, &stack) || !vwrite(off, in, d, "rr", 16, &s)) return 0;
-        emit("{ BbVec rr = %s; rr.q[%d] = rc_ld(%s, 8); %s }\n", a.s, high, ad.s, s.s);
+        {
+            const int ro = last->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)last->disp);
+            emit("{ BbVec rr = %s; rr.q[%d] = %s(%s, 8); %s }\n", a.s, high, ld_fn(stack, ro), ad.s, s.s);
+        }
         return 1;
     }
     case M(VINSERTF128): case M(VINSERTI128):
@@ -1177,7 +1201,7 @@ static int translate_extra(uint64_t off, const BbInsn *in) {
         emit("{ const uint64_t cy = " COND "; ", 2);
         if (d->type == OP_MEM) {
             if (!address(off, in, d, &ad, &stack)) return 0;
-            emit("const uint64_t ea = %s; const uint64_t a = %s(ea, %d); ", ad.s, stack ? "rc_lds" : "rc_ld", size);
+            emit("const uint64_t ea = %s; const uint64_t a = %s(ea, %d); ", ad.s, ld_fn(stack, 0), size);
         } else {
             if (!read_op(off, in, d, size, &a)) return 0;
             emit("const uint64_t a = %s; ", a.s);
@@ -1186,7 +1210,7 @@ static int translate_extra(uint64_t off, const BbInsn *in) {
         emit("const uint64_t b = %s; const uint64_t v = (a %s b %s cy) & 0x%" PRIx64 "ull; "
              "c->flags = rc_carry_flags(rc_flags(fk, fa, fb, fr, fz, fcf, c->flags), %d, a, b, cy, v, %d); fk = FK_CPU; ",
              b.s, op, op, mask(size), m == M(SBB), size);
-        if (d->type == OP_MEM) emit("%s(ea, %d, v);", stack ? "rc_sts" : "rc_st", size);
+        if (d->type == OP_MEM) emit("%s(ea, %d, v);", st_fn(stack), size);
         else {
             if (!write_op(off, in, d, "v", &w)) return 0;
             emit("%s", w.s);
@@ -1202,7 +1226,7 @@ static int translate_extra(uint64_t off, const BbInsn *in) {
         if (d->type == OP_MEM) { /* register bit offsets (reaching outside the operand): the interpreter */
             if (src->type != OP_IMM || !address(off, in, d, &ad, &stack)) return 0;
             emit("const uint64_t ea = %s; const unsigned bit = (unsigned)(%s) & %d; ", ad.s, b.s, bits - 1);
-            emit("const uint64_t a = %s(ea, %d); ", stack ? "rc_lds" : "rc_ld", size);
+            emit("const uint64_t a = %s(ea, %d); ", ld_fn(stack, 0), size);
         } else if (gpr(d)) {
             if (!read_op(off, in, d, size, &a)) return 0;
             emit("const uint64_t a = %s; const unsigned bit = (unsigned)(%s) & %d; ", a.s, b.s, bits - 1);
@@ -1213,7 +1237,7 @@ static int translate_extra(uint64_t off, const BbInsn *in) {
              "((a & bm) ? F_CF : 0); fk = FK_CPU; ");
         if (m != M(BT)) {
             emit("const uint64_t v = %s; ", calc);
-            if (d->type == OP_MEM) emit("%s(ea, %d, v);", stack ? "rc_sts" : "rc_st", size);
+            if (d->type == OP_MEM) emit("%s(ea, %d, v);", st_fn(stack), size);
             else {
                 if (!write_op(off, in, d, "v", &w)) return 0;
                 emit("%s", w.s);
@@ -1229,7 +1253,7 @@ static int translate_extra(uint64_t off, const BbInsn *in) {
         emit("{ const unsigned n = (unsigned)r[RCX] & %d; if (n) { ", size == 8 ? 63 : 31);
         if (d->type == OP_MEM) {
             if (!address(off, in, d, &ad, &stack)) return 0;
-            emit("const uint64_t ea = %s; const uint64_t a = %s(ea, %d); ", ad.s, stack ? "rc_lds" : "rc_ld", size);
+            emit("const uint64_t ea = %s; const uint64_t a = %s(ea, %d); ", ad.s, ld_fn(stack, 0), size);
         } else if (gpr(d)) {
             if (!read_op(off, in, d, size, &a)) return 0;
             emit("const uint64_t a = %s; ", a.s);
@@ -1242,7 +1266,7 @@ static int translate_extra(uint64_t off, const BbInsn *in) {
                   bits - 1, mask(size));
         emit("c->flags = rc_shift_flags(rc_flags(fk, fa, fb, fr, fz, fcf, c->flags), %d, %s, n, v, %d); fk = FK_CPU; ",
              m == M(SHL) ? 0 : m == M(SHR) ? 1 : 2, m == M(SAR) ? str("(uint64_t)(int64_t)(%s)a", sext[size]).s : "a", size);
-        if (d->type == OP_MEM) emit("%s(ea, %d, v);", stack ? "rc_sts" : "rc_st", size);
+        if (d->type == OP_MEM) emit("%s(ea, %d, v);", st_fn(stack), size);
         else {
             if (!write_op(off, in, d, "v", &w)) return 0;
             emit("%s", w.s);
@@ -1277,7 +1301,7 @@ static int translate_shift_mul(uint64_t off, const BbInsn *in) {
         emit("{ ");
         if (d->type == OP_MEM) {
             if (!address(off, in, d, &da, &stack)) return 0;
-            emit("const uint64_t ea = %s; const uint64_t a = %s(ea, %d); ", da.s, stack ? "rc_lds" : "rc_ld", size);
+            emit("const uint64_t ea = %s; const uint64_t a = %s(ea, %d); ", da.s, ld_fn(stack, 0), size);
         } else if (gpr(d)) {
             if (!read_op(off, in, d, size, &a)) return 0;
             emit("const uint64_t a = %s; ", a.s);
@@ -1290,7 +1314,7 @@ static int translate_shift_mul(uint64_t off, const BbInsn *in) {
                   count >= (unsigned)bits ? (unsigned)bits - 1 : count, mask(size));
         emit("c->flags = rc_shift_flags(rc_flags(fk, fa, fb, fr, fz, fcf, c->flags), %d, %s, %u, v, %d); fk = FK_CPU; ",
              m == M(SHL) ? 0 : m == M(SHR) ? 1 : 2, m == M(SAR) ? str("(uint64_t)(int64_t)(%s)a", sext[size]).s : "a", count, size);
-        if (d->type == OP_MEM) emit("%s(ea, %d, v);", stack ? "rc_sts" : "rc_st", size);
+        if (d->type == OP_MEM) emit("%s(ea, %d, v);", st_fn(stack), size);
         else {
             if (!write_op(off, in, d, "v", &w)) return 0;
             emit("%s", w.s);
@@ -1325,8 +1349,8 @@ static int rmw_dest(uint64_t off, const BbInsn *in, const BbOp *d, Str *load, St
     int stack = 0;
     if (d->type == OP_MEM) {
         if (!address(off, in, d, &ad, &stack)) return 0;
-        *load = str("const uint64_t ea = %s; const uint64_t a = %s(ea, %d);", ad.s, stack ? "rc_lds" : "rc_ld", d->size);
-        *put = str("%s(ea, %d, v);", stack ? "rc_sts" : "rc_st", d->size);
+        *load = str("const uint64_t ea = %s; const uint64_t a = %s(ea, %d);", ad.s, ld_fn(stack, 0), d->size);
+        *put = str("%s(ea, %d, v);", st_fn(stack), d->size);
         return 1;
     }
     if (!gpr(d) || !read_op(off, in, d, d->size, &ad) || !write_op(off, in, d, "v", &w)) return 0;
