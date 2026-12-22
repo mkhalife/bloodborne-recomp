@@ -380,9 +380,9 @@ static int is_sync_import(const char *name) {
 }
 
 typedef enum {
-    DI_NONE, DI_LDIV, DI_WCSLEN, DI_WMEMCMP, DI_WCSCMP, DI_WCSCHR,
+    DI_NONE, DI_LDIV, DI_WCSLEN, DI_WMEMCMP, DI_WCSCMP, DI_WCSCHR, DI_WCSRCHR,
     DI_I0_U8, DI_I0_U64, DI_I1_I32, DI_I1_U64, DI_I2_I32, DI_I2_U64, DI_I3_I32, DI_I3_U64,
-    DI_F1, DI_F2, DI_FSIN, DI_MODFF, DI_GNM_PS, DI_GNM_VS
+    DI_F1, DI_F2, DI_FSIN, DI_MODFF, DI_GNM_POP, DI_GNM_PS, DI_GNM_VS
 } DirectImportKind;
 
 static DirectImportKind direct_import_kind(const char *name) {
@@ -392,8 +392,10 @@ static DirectImportKind direct_import_kind(const char *name) {
     if (!strcmp(name, "wmemcmp")) return DI_WMEMCMP;
     if (!strcmp(name, "wcscmp")) return DI_WCSCMP;
     if (!strcmp(name, "wcschr")) return DI_WCSCHR;
+    if (!strcmp(name, "wcsrchr")) return DI_WCSRCHR;
     if (!strcmp(name, "sceGnmIsUserPaEnabled")) return DI_I0_U8;
     if (!strcmp(name, "pthread_self") || !strcmp(name, "scePthreadSelf") ||
+        !strcmp(name, "sceKernelReadTsc") ||
         !strcmp(name, "_Getpctype") || !strcmp(name, "_Getptolower") || !strcmp(name, "_Getptoupper")) return DI_I0_U64;
     if (!strcmp(name, "pthread_mutex_lock") || !strcmp(name, "pthread_mutex_unlock") ||
         !strcmp(name, "pthread_mutex_trylock") ||
@@ -413,7 +415,9 @@ static DirectImportKind direct_import_kind(const char *name) {
     if (!strcmp(name, "powf") || !strcmp(name, "fmodf") || !strcmp(name, "atan2f")) return DI_F2;
     if (!strcmp(name, "_FSin")) return DI_FSIN;
     if (!strcmp(name, "modff")) return DI_MODFF;
-    if (!strcmp(name, "sceGnmSetPsShader")) return DI_GNM_PS;
+    if (!strcmp(name, "sceGnmInsertPopMarker")) return DI_GNM_POP;
+    if (!strcmp(name, "sceGnmSetPsShader") || !strcmp(name, "sceGnmSetCsShader") ||
+        !strcmp(name, "sceGnmInsertPushMarker")) return DI_GNM_PS;
     if (!strcmp(name, "sceGnmSetVsShader")) return DI_GNM_VS;
     return DI_NONE;
 }
@@ -424,6 +428,7 @@ static void emit_direct_import_body(DirectImportKind di) {
     case DI_WMEMCMP: emit("r[RAX] = (uint32_t)rc_wmemcmp(r[RDI], r[RSI], r[RDX]);"); break;
     case DI_WCSCMP:  emit("r[RAX] = (uint32_t)rc_wcscmp(r[RDI], r[RSI]);"); break;
     case DI_WCSCHR:  emit("r[RAX] = rc_wcschr(r[RDI], (uint32_t)r[RSI]);"); break;
+    case DI_WCSRCHR: emit("r[RAX] = rc_wcsrchr(r[RDI], (uint32_t)r[RSI]);"); break;
     case DI_I0_U8:   emit("r[RAX] = (uint32_t)((uint8_t (*)(void))(uintptr_t)fp)();"); break;
     case DI_I0_U64:  emit("r[RAX] = ((uint64_t (*)(void))(uintptr_t)fp)();"); break;
     case DI_I1_I32:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t))(uintptr_t)fp)(r[RDI]);"); break;
@@ -436,6 +441,7 @@ static void emit_direct_import_body(DirectImportKind di) {
     case DI_F2:      emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, float))(uintptr_t)fp)(xmm[0].f[0], xmm[1].f[0]); rc_vset(&xmm[0], rv, 16, 1);"); break;
     case DI_FSIN:    emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, uint32_t))(uintptr_t)fp)(xmm[0].f[0], (uint32_t)r[RDI]); rc_vset(&xmm[0], rv, 16, 1);"); break;
     case DI_MODFF:   emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, uint64_t))(uintptr_t)fp)(xmm[0].f[0], r[RDI]); rc_vset(&xmm[0], rv, 16, 1);"); break;
+    case DI_GNM_POP: emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint32_t))(uintptr_t)fp)(r[RDI], (uint32_t)r[RSI]);"); break;
     case DI_GNM_PS:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint32_t, uint64_t))(uintptr_t)fp)(r[RDI], (uint32_t)r[RSI], r[RDX]);"); break;
     case DI_GNM_VS:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t))(uintptr_t)fp)(r[RDI], (uint32_t)r[RSI], r[RDX], (uint32_t)r[RCX]);"); break;
     default: break;
