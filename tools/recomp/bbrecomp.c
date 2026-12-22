@@ -1916,7 +1916,7 @@ static uint64_t table_bound(const Insn *list, size_t n, int index, uint64_t load
     int reg = index, taken = 0;
     uint64_t mask = ~UINT64_C(0);
     uint64_t at = load_at;
-    for (int steps = 0; steps < 24; ++steps) {
+    for (int steps = 0; steps < 96; ++steps) {
         const Insn *p = path_before(list, n, at, &taken);
         if (!p) return 0;
         const BbInsn *x = &p->in;
@@ -1990,7 +1990,7 @@ static int jump_table(Function fn, const Insn *list, size_t n, uint64_t *work, s
     const int index = load->op[1].index;
     uint64_t table = 0, entries = 0;
     int tr = t; /* the register the table's address was in: T, or what T was copied from */
-    for (size_t k = a - 1; k-- > 0 && k + 32 > n;) { /* the nearest; the default case can sit between */
+    for (size_t k = a - 1; k-- > 0 && k + 96 > n;) { /* the nearest; the default case can sit between */
         const Insn *x = &list[k];
         if (!table && x->in.mnemonic == M(LEA) && x->in.op[0].type == OP_REG && x->in.op[0].reg == tr &&
             x->in.op[1].base == 0xfe && x->in.op[1].index == 0xff)
@@ -2029,6 +2029,19 @@ static int jump_table(Function fn, const Insn *list, size_t n, uint64_t *work, s
             if (x->mnemonic == M(CMP)) continue;
             if (x->mnemonic == M(MOV) && x->op[0].type == OP_REG && x->op[0].reg == index && x->op[1].type == OP_REG &&
                 x->op[1].reg == from) ok = 1;
+        }
+        /* Or copied earlier in the function before intervening non-clobbering instructions
+         * (e.g., clang's mov r0d, r3d before test/je/cmp r3d, N; ja). */
+        for (size_t j = k; !ok && j-- > 0 && j + 128 > k;) {
+            const BbInsn *x = &list[j].in;
+            const int xm = x->mnemonic;
+            if (xm == M(CALL) || xm == M(RET)) break;
+            if (xm == M(MOV) && gpr(&x->op[0]) && x->op[0].size >= 4 && x->op[0].reg == index &&
+                gpr(&x->op[1]) && x->op[1].size >= 4 && x->op[1].reg == from) {
+                ok = 1;
+                break;
+            }
+            if (x->count && gpr(&x->op[0]) && (x->op[0].reg == index || x->op[0].reg == from)) break;
         }
         if (!ok) entries = 0;
         break;
