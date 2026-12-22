@@ -289,6 +289,8 @@ int main(int argc, char **argv) {
                                          : (ci->r[RSI] + (uint64_t)((int64_t)(rnd() % 33) - 16));
                 ci->r[RCX] = (rnd() % 4 == 0) ? 0 : (rnd() % 48);
             }
+            if (mn == ZYDIS_MNEMONIC_MASKMOVDQU || mn == ZYDIS_MNEMONIC_VMASKMOVDQU)
+                ci->r[RDI] = SCRATCH_AT + 0x4000 + (rnd() % 0x1000);
             if (uses_rip) {
                 for (int i = 0; i < RIP_SIZE; i += 8) { uint64_t v = rnd(); memcpy(rip_mem + i, &v, 8); }
             }

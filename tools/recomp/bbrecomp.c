@@ -1419,6 +1419,24 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
         emit("{ const BbVec a = %s; BbVec rr = a; for (int h = 0; h < %d; ++h) { %s } %s }\n", a.s, w / 16, body.s, s.s);
         return 1;
     }
+    case M(MASKMOVDQU): case M(VMASKMOVDQU):
+        if (in->count >= 3 && in->op[2].type == OP_MEM && in->op[2].segment) return 0;
+        if (!vread(off, in, &in->op[0], &a) || !vread(off, in, &in->op[1], &b)) return 0;
+        emit("{ const BbVec v = %s, mk = %s; uint8_t *dst = (uint8_t *)(uintptr_t)r[RDI]; %s"
+             "for (int i = 0; i < 16; ++i) if (mk.b[i] & 0x80) dst[i] = v.b[i]; }\n",
+             a.s, b.s, func_ordered ? "bb_fence_store(); " : "");
+        return 1;
+    case M(VZEROUPPER): case M(VZEROALL): {
+        const int off_b = (m == M(VZEROUPPER)) ? 16 : 0;
+        const int len_b = (m == M(VZEROUPPER)) ? 16 : 32;
+        emit("{");
+        for (int k = 0; k < 16; ++k) {
+            if (vused >> k & 1) emit(" memset(xmm[%d].b + %d, 0, %d);", k, off_b, len_b);
+            else emit(" memset(c->v[%d].b + %d, 0, %d);", k, off_b, len_b);
+        }
+        emit(" }\n");
+        return 1;
+    }
     default: {
         /* Integer lanes (the interpreter's ibinary): rr.field[i] = (type)(expr). */
         static const struct { int m, vm, es; const char *field, *type, *expr; } lanes[] = {
