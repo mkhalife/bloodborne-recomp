@@ -382,7 +382,8 @@ static int is_sync_import(const char *name) {
 typedef enum {
     DI_NONE, DI_LDIV, DI_WCSLEN, DI_WMEMCMP, DI_WCSCMP, DI_WCSCHR, DI_WCSRCHR,
     DI_I0_U8, DI_I0_U64, DI_I1_I32, DI_I1_U64, DI_I2_I32, DI_I2_U64, DI_I3_I32, DI_I3_U64,
-    DI_F1, DI_F2, DI_FSIN, DI_MODFF, DI_GNM_POP, DI_GNM_PS, DI_GNM_VS
+    DI_F1, DI_F2, DI_FSIN, DI_FLOG, DI_MODFF, DI_D1, DI_D2, DI_MODF,
+    DI_GNM_POP, DI_GNM_PS, DI_GNM_VS
 } DirectImportKind;
 
 static DirectImportKind direct_import_kind(const char *name) {
@@ -406,15 +407,22 @@ static DirectImportKind direct_import_kind(const char *name) {
         !strcmp(name, "scePthreadRwlockUnlock")) return DI_I1_I32;
     if (!strcmp(name, "strlen")) return DI_I1_U64;
     if (!strcmp(name, "strcmp")) return DI_I2_I32;
-    if (!strcmp(name, "strchr") || !strcmp(name, "strstr")) return DI_I2_U64;
-    if (!strcmp(name, "strncmp") || !strcmp(name, "memcmp")) return DI_I3_I32;
+    if (!strcmp(name, "strchr") || !strcmp(name, "strstr") || !strcmp(name, "wcscpy")) return DI_I2_U64;
+    if (!strcmp(name, "strncmp") || !strcmp(name, "memcmp") || !strcmp(name, "wcsncmp")) return DI_I3_I32;
     if (!strcmp(name, "memcpy") || !strcmp(name, "memset") || !strcmp(name, "memmove") ||
-        !strcmp(name, "wmemcpy") || !strcmp(name, "wmemset")) return DI_I3_U64;
+        !strcmp(name, "wmemcpy") || !strcmp(name, "wmemset") || !strcmp(name, "wmemmove") ||
+        !strcmp(name, "wcsncpy")) return DI_I3_U64;
     if (!strcmp(name, "expf") || !strcmp(name, "exp2f") || !strcmp(name, "tanf") ||
-        !strcmp(name, "atanf") || !strcmp(name, "asinf") || !strcmp(name, "acosf")) return DI_F1;
+        !strcmp(name, "tanhf") || !strcmp(name, "atanf") || !strcmp(name, "asinf") ||
+        !strcmp(name, "acosf")) return DI_F1;
     if (!strcmp(name, "powf") || !strcmp(name, "fmodf") || !strcmp(name, "atan2f")) return DI_F2;
     if (!strcmp(name, "_FSin")) return DI_FSIN;
+    if (!strcmp(name, "_FLog")) return DI_FLOG;
     if (!strcmp(name, "modff")) return DI_MODFF;
+    if (!strcmp(name, "exp") || !strcmp(name, "exp2") || !strcmp(name, "tan") ||
+        !strcmp(name, "atan") || !strcmp(name, "asin") || !strcmp(name, "acos")) return DI_D1;
+    if (!strcmp(name, "pow") || !strcmp(name, "fmod") || !strcmp(name, "atan2")) return DI_D2;
+    if (!strcmp(name, "modf")) return DI_MODF;
     if (!strcmp(name, "sceGnmInsertPopMarker")) return DI_GNM_POP;
     if (!strcmp(name, "sceGnmSetPsShader") || !strcmp(name, "sceGnmSetCsShader") ||
         !strcmp(name, "sceGnmInsertPushMarker")) return DI_GNM_PS;
@@ -440,7 +448,11 @@ static void emit_direct_import_body(DirectImportKind di) {
     case DI_F1:      emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float))(uintptr_t)fp)(xmm[0].f[0]); rc_vset(&xmm[0], rv, 16, 1);"); break;
     case DI_F2:      emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, float))(uintptr_t)fp)(xmm[0].f[0], xmm[1].f[0]); rc_vset(&xmm[0], rv, 16, 1);"); break;
     case DI_FSIN:    emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, uint32_t))(uintptr_t)fp)(xmm[0].f[0], (uint32_t)r[RDI]); rc_vset(&xmm[0], rv, 16, 1);"); break;
+    case DI_FLOG:    emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, int32_t))(uintptr_t)fp)(xmm[0].f[0], (int32_t)r[RDI]); rc_vset(&xmm[0], rv, 16, 1);"); break;
     case DI_MODFF:   emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, uint64_t))(uintptr_t)fp)(xmm[0].f[0], r[RDI]); rc_vset(&xmm[0], rv, 16, 1);"); break;
+    case DI_D1:      emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.fd[0] = ((double (*)(double))(uintptr_t)fp)(xmm[0].fd[0]); rc_vset(&xmm[0], rv, 16, 1);"); break;
+    case DI_D2:      emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.fd[0] = ((double (*)(double, double))(uintptr_t)fp)(xmm[0].fd[0], xmm[1].fd[0]); rc_vset(&xmm[0], rv, 16, 1);"); break;
+    case DI_MODF:    emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.fd[0] = ((double (*)(double, uint64_t))(uintptr_t)fp)(xmm[0].fd[0], r[RDI]); rc_vset(&xmm[0], rv, 16, 1);"); break;
     case DI_GNM_POP: emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint32_t))(uintptr_t)fp)(r[RDI], (uint32_t)r[RSI]);"); break;
     case DI_GNM_PS:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint32_t, uint64_t))(uintptr_t)fp)(r[RDI], (uint32_t)r[RSI], r[RDX]);"); break;
     case DI_GNM_VS:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t))(uintptr_t)fp)(r[RDI], (uint32_t)r[RSI], r[RDX], (uint32_t)r[RCX]);"); break;
@@ -2407,8 +2419,8 @@ static void generate(Function fn, uint64_t *stats) {
         if (direct_imports && (m == M(CALL) || m == M(JMP)) && in->op[0].type == OP_IMM) {
             const uint64_t t = list[i].off + (uint64_t)in->op[0].disp;
             const DirectImportKind di = direct_import_kind(import_name(t));
-            if (di == DI_F1 || di == DI_FSIN || di == DI_MODFF) vused |= 1u;
-            else if (di == DI_F2) vused |= 3u;
+            if (di == DI_F1 || di == DI_FSIN || di == DI_FLOG || di == DI_MODFF || di == DI_D1 || di == DI_MODF) vused |= 1u;
+            else if (di == DI_F2 || di == DI_D2) vused |= 3u;
         }
     }
     if (trace_points) { /* the trace reads the locals: all of them are kept */
