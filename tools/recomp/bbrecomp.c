@@ -505,9 +505,10 @@ static void jump(Range f, uint64_t t, int unconditional) {
                  "if (__builtin_expect(r[RSP] == entry_rsp, 1)) rc->tail(c); else rc->bail(c, entry_rsp); return; }",
                  iname, ld_fn(1, 0), t);
         } else if (di != DI_NONE) {
-            emit("/* %s (direct tail) */ { const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
-                 "if (__builtin_expect(r[RSP] == entry_rsp && fp && (fp < B || fp >= B + 0x%" PRIx64 "ull), 1)) { ",
-                 iname, got, image_end);
+            emit("/* %s (direct tail) */ { static uint64_t di_host; const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
+                 "const uint64_t ok = __atomic_load_n(&di_host, __ATOMIC_RELAXED); "
+                 "if (__builtin_expect(r[RSP] == entry_rsp && fp && (fp == ok || (rc->is_host && rc->is_host(fp) && (__atomic_store_n(&di_host, fp, __ATOMIC_RELAXED), 1))), 1)) { ",
+                 iname, got);
             emit_direct_import_body(di);
             emit(" const uint64_t ret = %s(r[RSP], 8); r[RSP] += 8; " SPILL " c->rip = ret; return; } "
                  SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; "
@@ -726,8 +727,9 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
                          SPILL " rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64 "ull); " RELOAD_IF " fl = c->flags; } fk = FK_CPU; }\n", t, next);
                     return 1;
                 }
-                emit("{ const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
-                     "if (__builtin_expect(fp && (fp < B || fp >= B + 0x%" PRIx64 "ull), 1)) { ", got, image_end);
+                emit("{ static uint64_t di_host; const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
+                     "const uint64_t ok = __atomic_load_n(&di_host, __ATOMIC_RELAXED); "
+                     "if (__builtin_expect(fp && (fp == ok || (rc->is_host && rc->is_host(fp) && (__atomic_store_n(&di_host, fp, __ATOMIC_RELAXED), 1))), 1)) { ", got);
                 emit_direct_import_body(di);
                 emit(" } else { " SPILL " rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64 "ull); " RELOAD_IF " fl = c->flags; } fk = FK_CPU; }\n", t, next);
                 return 1;
