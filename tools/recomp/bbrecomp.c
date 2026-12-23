@@ -898,7 +898,9 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
     switch (m) {
     case M(MOVAPS): case M(MOVUPS): case M(MOVAPD): case M(MOVUPD): case M(MOVDQA): case M(MOVDQU):
     case M(VMOVAPS): case M(VMOVUPS): case M(VMOVAPD): case M(VMOVUPD): case M(VMOVDQA): case M(VMOVDQU):
-    case M(LDDQU): case M(VLDDQU):
+    case M(LDDQU): case M(VLDDQU): case M(MOVNTPS): case M(VMOVNTPS):
+    case M(MOVNTDQ): case M(VMOVNTDQ): case M(MOVNTPD): case M(VMOVNTPD):
+    case M(MOVNTDQA): case M(VMOVNTDQA):
         if (!vread(off, in, &in->op[1], &a) || !vwrite(off, in, &in->op[0], a.s, in->op[0].size, &s)) return 0;
         emit("%s\n", s.s);
         return 1;
@@ -1031,6 +1033,15 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
              "for (int i = 0; i < %d; i += 2) rr.q[i] = rr.q[i + 1] = a.q[i]; %s }\n",
              a.s, w / 8, s.s);
         return 1;
+    case M(CVTPS2PD): case M(VCVTPS2PD): case M(CVTDQ2PD): case M(VCVTDQ2PD): {
+        const int out_w = in->op[0].size;
+        const int lanes = out_w / 8;
+        const int from_ps = m == M(CVTPS2PD) || m == M(VCVTPS2PD);
+        if (!vread(off, in, &in->op[1], &a) || !vwrite(off, in, &in->op[0], "rr", out_w, &s)) return 0;
+        emit("{ const BbVec x = %s; BbVec rr; memset(&rr, 0, sizeof(rr)); for (int i = 0; i < %d; ++i) rr.fd[i] = %s; %s }\n",
+             a.s, lanes, from_ps ? "(double)x.f[i]" : "(double)x.sd[i]", s.s);
+        return 1;
+    }
     case M(CVTPD2PS): case M(VCVTPD2PS): case M(CVTPD2DQ): case M(VCVTPD2DQ):
     case M(CVTTPD2DQ): case M(VCVTTPD2DQ): {
         if (!vread(off, in, &in->op[1], &a) || !vwrite(off, in, &in->op[0], "rr", 16, &s)) return 0;
