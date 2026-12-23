@@ -252,12 +252,16 @@ def main():
     emit('step', step='check')
     if isinstance(kit.live_sites, tuple):
         live_sites_sha = sha256(kit.live_sites[1])
+        live_sites_script_sha = sha256(kit.live_sites[0])
     elif kit.live_sites:
         live_sites_sha = sha256(kit.live_sites)
+        live_sites_script_sha = ''
     else:
         live_sites_sha = ''
+        live_sites_script_sha = ''
     key = {'format': FORMAT, 'recomp': kit.version, 'eboot_sha256': sha256(args.game / 'eboot.bin'),
-           'annotations_sha256': sha256(kit.annotations), 'live_sites_sha256': live_sites_sha}
+           'annotations_sha256': sha256(kit.annotations), 'live_sites_sha256': live_sites_sha,
+           'live_sites_script_sha256': live_sites_script_sha}
     prepare(kit, args.game, build, key)
     version = run([clang, '--version'], 'Reading the compiler version').stdout.splitlines()[0]
     objects = compile_all(kit, clang, resource, build, args.jobs, version)

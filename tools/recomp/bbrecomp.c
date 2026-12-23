@@ -186,6 +186,33 @@ static size_t redirect_count;
 typedef struct { uint64_t offset; uint8_t bytes[16]; uint8_t size; } LivePatch;
 static LivePatch *live_patches;
 static size_t live_patch_count;
+static uint64_t *emitted_live_sites;
+static size_t emitted_live_site_count;
+static uint64_t *rejected_live_sites;
+static size_t rejected_live_site_count;
+static uint64_t pending_redir_site;
+
+static int live_site_in(const uint64_t *list, size_t count, uint64_t key) {
+    for (size_t i = 0; i < count; ++i)
+        if (list[i] == key) return 1;
+    return 0;
+}
+
+static void reject_live_site(uint64_t off, uint8_t size) {
+    const uint64_t key = (off << 8) | (uint64_t)size;
+    if (!live_site_in(rejected_live_sites, rejected_live_site_count, key)) {
+        rejected_live_sites = realloc(rejected_live_sites, (rejected_live_site_count + 1) * sizeof(*rejected_live_sites));
+        rejected_live_sites[rejected_live_site_count++] = key;
+    }
+}
+
+static void record_live_site(uint64_t off, uint8_t size) {
+    const uint64_t key = (off << 8) | (uint64_t)size;
+    if (live_site_in(rejected_live_sites, rejected_live_site_count, key)) return;
+    if (live_site_in(emitted_live_sites, emitted_live_site_count, key)) return;
+    emitted_live_sites = realloc(emitted_live_sites, (emitted_live_site_count + 1) * sizeof(*emitted_live_sites));
+    emitted_live_sites[emitted_live_site_count++] = key;
+}
 
 static int by_offset(const void *a, const void *b);
 
@@ -258,6 +285,7 @@ static int address(uint64_t off, const BbInsn *in, const BbOp *op, Str *s, int *
     size_t n = 0;
     int disp_at = 0;
     if (op->base == 0xfe && is_redirect_site(off, &disp_at)) {
+        pending_redir_site = ((off + (uint64_t)disp_at) << 8) | 4u;
         n += (size_t)snprintf(text + n, sizeof(text) - n,
                               "((B + 0x%" PRIx64 "ull) + (uint64_t)(int64_t)rc_ld_disp32(B + 0x%" PRIx64 "ull))",
                               off + in->length, off + (uint64_t)disp_at);
@@ -2517,7 +2545,7 @@ static void generate(Function fn, uint64_t *stats) {
     /* Labels only where a direct jump goes (and the entry), or everywhere in a function with a
      * computed jump: every other address an indirect jump or an interpreted branch reaches goes
      * back to the translator (L_dispatch). */
-    uint64_t *targets = malloc((2 * count + 1 + table_target_count + live_patch_count * 17) * sizeof(*targets));
+    uint64_t *targets = malloc((3 * count + 1 + table_target_count + live_patch_count * 17) * sizeof(*targets));
     size_t target_count = 0;
     targets[target_count++] = f.start;
     /* Up to 1000 instructions: a label everywhere in a larger function made clang's -O2 run for
@@ -2544,12 +2572,25 @@ static void generate(Function fn, uint64_t *stats) {
     size_t active_patch_count = 0;
     if (!snippet_mode && base && live_patch_count) {
         for (size_t p = 0; p < live_patch_count; ++p) {
-            if (live_patches[p].offset < f.start || live_patches[p].offset + live_patches[p].size > f.end) continue;
+            const uint64_t pend = live_patches[p].offset + live_patches[p].size;
+            if (pend <= f.start || live_patches[p].offset >= f.end) continue;
+            if (live_patches[p].offset < f.start || pend > f.end) {
+                reject_live_site(live_patches[p].offset, live_patches[p].size);
+                fprintf(stderr, "bbrecomp: warning: live patch 0x%" PRIx64 " (%u bytes) straddles boundary of "
+                                "0x%" PRIx64 "; omitted from manifest\n",
+                        live_patches[p].offset, (unsigned)live_patches[p].size, f.start);
+                continue;
+            }
             ActivePatch ap;
-            if (!decode_live_patch(f, list, count, targets, target_count, &live_patches[p], &ap)) continue;
+            if (!decode_live_patch(f, list, count, targets, target_count, &live_patches[p], &ap)) {
+                reject_live_site(live_patches[p].offset, live_patches[p].size);
+                fprintf(stderr, "bbrecomp: warning: live patch 0x%" PRIx64 " (%u bytes) could not be decoded in "
+                                "0x%" PRIx64 "; omitted from manifest\n",
+                        live_patches[p].offset, live_patches[p].size, f.start);
+                continue;
+            }
             active_patches = realloc(active_patches, (active_patch_count + 1) * sizeof(*active_patches));
             active_patches[active_patch_count++] = ap;
-            const uint64_t pend = ap.patch->offset + ap.patch->size;
             if (ap.falls_to_end && pend < f.end) targets[target_count++] = pend;
             for (size_t k = 0; k < ap.count; ++k) {
                 const BbInsn *in = &ap.insns[k].in;
@@ -2598,6 +2639,23 @@ static void generate(Function fn, uint64_t *stats) {
             else if (di == DI_F2 || di == DI_D2) vused |= 3u;
         }
     }
+    for (size_t ap_i = 0; ap_i < active_patch_count; ++ap_i) {
+        const ActivePatch *ap = &active_patches[ap_i];
+        for (size_t k = 0; k < ap->count; ++k) {
+            const BbInsn *in = &ap->insns[k].in;
+            for (int op_i = 0; op_i < 5; ++op_i)
+                if (in->op[op_i].type == OP_REG && in->op[op_i].kind == RK_VEC && in->op[op_i].reg < 16)
+                    vused |= 1u << in->op[op_i].reg;
+            const int m = in->mnemonic;
+            if (!in->vex && (m == M(BLENDVPS) || m == M(BLENDVPD) || m == M(PBLENDVB))) vused |= 1;
+            if (direct_imports && (m == M(CALL) || m == M(JMP)) && in->op[0].type == OP_IMM) {
+                const uint64_t t = ap->insns[k].off + (uint64_t)in->op[0].disp;
+                const DirectImportKind di = direct_import_kind(import_name(t));
+                if (di == DI_F1 || di == DI_FSIN || di == DI_FLOG || di == DI_MODFF || di == DI_D1 || di == DI_MODF) vused |= 1u;
+                else if (di == DI_F2 || di == DI_D2) vused |= 3u;
+            }
+        }
+    }
     if (trace_points) { /* the trace reads the locals: all of them are kept */
         emit("#define RC_VOUT");
         for (int k = 0; k < 16; ++k) if (vused >> k & 1) emit(" c->v[%d] = xmm[%d];", k, k);
@@ -2631,14 +2689,20 @@ static void generate(Function fn, uint64_t *stats) {
                     else emit("{ dn = B + 0x%" PRIx64 "ull; goto L_dispatch; } ", f.end);
                 }
                 emit("}\n");
+                record_live_site(ap->patch->offset, ap->patch->size);
             } else {
                 fseek(out, pmark, SEEK_SET);
+                reject_live_site(ap->patch->offset, ap->patch->size);
+                fprintf(stderr, "bbrecomp: warning: live patch 0x%" PRIx64 " (%u bytes) could not be translated in "
+                                "0x%" PRIx64 "; omitted from manifest\n",
+                        ap->patch->offset, ap->patch->size, f.start);
             }
-            break;
         }
         ++stats[2];
         const long mark = ftell(out);
+        pending_redir_site = 0;
         if (translate(f, x->off, &x->in, stats)) {
+            if (pending_redir_site) record_live_site(pending_redir_site >> 8, (uint8_t)(pending_redir_site & 0xffu));
             ++stats[0];
         } else {
             fseek(out, mark, SEEK_SET); /* what a translation wrote before it gave up */
@@ -2951,7 +3015,11 @@ int main(int argc, char **argv) {
         emit("    {0x%" PRIx64 ", %" PRIu64 ", 0x%" PRIx64 "ull, f_%" PRIx64 ", &d_%" PRIx64 "},\n", functions[i].offset,
              functions[i].size, bbcpu_recomp_hash(base + functions[i].offset, functions[i].size), functions[i].offset,
              functions[i].offset);
-    emit("};\n\n__attribute__((visibility(\"default\"))) const RcFunction *bb_recomp_init(const RcApi *api, size_t *count) {\n");
+    emit("};\n\n__attribute__((visibility(\"default\"))) const uint64_t bb_recomp_live_sites[] = {\n");
+    for (size_t i = 0; i < emitted_live_site_count; ++i)
+        if (!live_site_in(rejected_live_sites, rejected_live_site_count, emitted_live_sites[i]))
+            emit("    0x%" PRIx64 "ull,\n", emitted_live_sites[i]);
+    emit("    0,\n};\n\n__attribute__((visibility(\"default\"))) const RcFunction *bb_recomp_init(const RcApi *api, size_t *count) {\n");
     emit("    rc = api;\n    *count = sizeof(table) / sizeof(table[0]);\n    return table;\n}\n");
     fclose(out);
     printf("%zu functions (%llu ordered, %llu relaxed; direct imports %s), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " indirect jumps left\n",
