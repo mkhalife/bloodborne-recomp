@@ -426,7 +426,8 @@ static DirectImportKind direct_import_kind(const char *name) {
     if (!strcmp(name, "sceGnmInsertPopMarker")) return DI_GNM_POP;
     if (!strcmp(name, "sceGnmSetPsShader") || !strcmp(name, "sceGnmSetCsShader") ||
         !strcmp(name, "sceGnmInsertPushMarker")) return DI_GNM_PS;
-    if (!strcmp(name, "sceGnmSetVsShader")) return DI_GNM_VS;
+    if (!strcmp(name, "sceGnmSetVsShader") || !strcmp(name, "sceGnmSetHsShader") ||
+        !strcmp(name, "sceGnmSetLsShader")) return DI_GNM_VS;
     return DI_NONE;
 }
 
