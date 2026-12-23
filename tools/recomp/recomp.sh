@@ -17,8 +17,14 @@ clang "${arch[@]}" -O1 -g -std=gnu11 -Wall -I$D/include -I$BBCPU/src tools/recom
     $D/lib/libZycore.a -o out/recomp/bbrecomp
 # Generated into $G/new; only files whose C changed are compiled again (OPT: clang's -O level).
 rm -rf out/recomp/gen/new; mkdir -p "$G/new"
-# The project's names for functions, in comments (annotations/functions.tsv).
-BB_JIT=0 BB_RECOMP_ANNOTATIONS=${BB_RECOMP_ANNOTATIONS-annotations/functions.tsv} out/recomp/bbrecomp out/eboot.elf out/recomp/functions.tsv "$G/new/recomp.c" "${offsets[@]}"
+# The project's names for functions, in comments (annotations/functions.tsv), and live-patched
+# sites when the runtime provides tools/live_sites.py or BB_RECOMP_LIVE_SITES.
+live_sites=${BB_RECOMP_LIVE_SITES-}
+if [[ -z $live_sites && -f ../tools/live_sites.py && -f ../gpu/shim/bbport_live_sites.def ]]; then
+    python3 ../tools/live_sites.py ../gpu/shim/bbport_live_sites.def -o out/recomp/live_sites.tsv
+    live_sites=out/recomp/live_sites.tsv
+fi
+BB_JIT=0 BB_RECOMP_ANNOTATIONS=${BB_RECOMP_ANNOTATIONS-annotations/functions.tsv} BB_RECOMP_LIVE_SITES=$live_sites out/recomp/bbrecomp out/eboot.elf out/recomp/functions.tsv "$G/new/recomp.c" "${offsets[@]}"
 for f in "$G"/recomp*.c; do [[ -e $f ]] && [[ ! -e $G/new/$(basename "$f") ]] && rm -f "$f" "$f.o"; done
 changed=()
 for f in "$G"/new/recomp*.c; do

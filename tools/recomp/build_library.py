@@ -65,11 +65,15 @@ class Kit:
         if (kit / 'bin' / 'bbrecomp').exists():
             self.bin, self.include, self.sdkless = kit / 'bin', [kit / 'include'], kit / 'sdkless'
             self.annotations = kit / 'annotations' / 'functions.tsv'
+            self.live_sites = kit / 'live_sites.tsv' if (kit / 'live_sites.tsv').exists() else None
             self.version = (kit / 'VERSION').read_text().strip()
         else:
             repo = HERE.parent.parent
             self.bin, self.include, self.sdkless = repo / 'out' / 'recomp', [repo.parent / 'bbcpu' / 'src', repo / 'deps' / 'include'], HERE / 'sdkless'
             self.annotations = repo / 'annotations' / 'functions.tsv'
+            def_file = repo.parent / 'gpu' / 'shim' / 'bbport_live_sites.def'
+            gen_script = repo.parent / 'tools' / 'live_sites.py'
+            self.live_sites = (gen_script, def_file) if gen_script.exists() and def_file.exists() else None
             try:
                 self.version = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
             except (OSError, subprocess.CalledProcessError):
@@ -141,8 +145,15 @@ def prepare(kit, game, build, key):
     offsets += modules.stdout.split()
     (build / 'scan' / 'all.txt').write_text('\n'.join(offsets) + '\n')
     emit('step', step='generate', functions=len(offsets))
+    gen_env = {**os.environ, 'BB_JIT': '0', 'BB_RECOMP_ANNOTATIONS': str(kit.annotations)}
+    if isinstance(kit.live_sites, tuple):
+        live_sites_tsv = build / 'scan' / 'live_sites.tsv'
+        run(py + [kit.live_sites[0], kit.live_sites[1], '-o', live_sites_tsv], 'Listing live sites')
+        gen_env['BB_RECOMP_LIVE_SITES'] = str(live_sites_tsv)
+    elif kit.live_sites:
+        gen_env['BB_RECOMP_LIVE_SITES'] = str(kit.live_sites)
     run([kit.bin / 'bbrecomp', build / 'image.elf', functions, build / 'gen' / 'recomp.c', '@' + str(build / 'scan' / 'all.txt')],
-        'Generating C', env={**os.environ, 'BB_JIT': '0', 'BB_RECOMP_ANNOTATIONS': str(kit.annotations)})
+        'Generating C', env=gen_env)
     stamp.write_text(json.dumps(key))
 
 
@@ -239,8 +250,14 @@ def main():
     build = args.work / 'build'
     build.mkdir(parents=True, exist_ok=True)
     emit('step', step='check')
+    if isinstance(kit.live_sites, tuple):
+        live_sites_sha = sha256(kit.live_sites[1])
+    elif kit.live_sites:
+        live_sites_sha = sha256(kit.live_sites)
+    else:
+        live_sites_sha = ''
     key = {'format': FORMAT, 'recomp': kit.version, 'eboot_sha256': sha256(args.game / 'eboot.bin'),
-           'annotations_sha256': sha256(kit.annotations)}
+           'annotations_sha256': sha256(kit.annotations), 'live_sites_sha256': live_sites_sha}
     prepare(kit, args.game, build, key)
     version = run([clang, '--version'], 'Reading the compiler version').stdout.splitlines()[0]
     objects = compile_all(kit, clang, resource, build, args.jobs, version)

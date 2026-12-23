@@ -34,12 +34,21 @@ typedef struct { uint32_t p_type, p_flags; uint64_t p_offset, p_vaddr, p_paddr, 
 
 static uint64_t base; /* where the image is mapped here */
 static uint64_t image_end;
-typedef struct { uint64_t start, end; int writable; } Seg;
+typedef struct { uint64_t start, end; int writable, exec; } Seg;
 static Seg segments[64];
 static int segment_count;
 static int is_ro_offset(uint64_t off) {
     for (int i = 0; i < segment_count; ++i)
         if (off >= segments[i].start && off < segments[i].end) return !segments[i].writable;
+    return 0;
+}
+static int is_extra_exec_segment(uint64_t off) {
+    int seen_exec = 0;
+    for (int i = 0; i < segment_count; ++i) {
+        if (!segments[i].exec) continue;
+        if (seen_exec && off >= segments[i].start && off < segments[i].end) return 1;
+        seen_exec = 1;
+    }
     return 0;
 }
 
@@ -89,7 +98,7 @@ static void map_image(const char *path) {
         const Elf64_Phdr *ph = (const Elf64_Phdr *)(data + eh->e_phoff + (uint64_t)i * eh->e_phentsize);
         if (ph->p_type != 1) continue;
         memcpy(image + ph->p_vaddr, data + ph->p_offset, ph->p_filesz);
-        if (segment_count < 64) segments[segment_count++] = (Seg){ph->p_vaddr, ph->p_vaddr + ph->p_memsz, !!(ph->p_flags & 2)};
+        if (segment_count < 64) segments[segment_count++] = (Seg){ph->p_vaddr, ph->p_vaddr + ph->p_memsz, !!(ph->p_flags & 2), !!(ph->p_flags & 1)};
         if (ph->p_flags & 1) bbcpu_add_guest_code(base + ph->p_vaddr, ph->p_memsz);
     }
     free(data);
@@ -172,19 +181,62 @@ static Str str(const char *format, ...) {
 static uint64_t mask(int size) { return size >= 8 ? ~UINT64_C(0) : (UINT64_C(1) << (size * 8)) - 1; }
 
 static int snippet_mode;
-static const uint64_t redirect_sites[48] = {
-    0x47c6dcull, 0x7e45beull, 0x7e4642ull, 0x7e6239ull, 0x7f706dull, 0x7f70adull,
-    0x7f79e5ull, 0x7f7be8ull, 0x7f7dbdull, 0x805898ull, 0x805d18ull, 0x806269ull,
-    0x8062f0ull, 0x809d62ull, 0x80a4c9ull, 0x80a876ull, 0xab9f0dull, 0xdca3edull,
-    0xee596aull, 0xee5a8aull, 0xee5baaull, 0xef06f1ull, 0xef6992ull, 0x1044943ull,
-    0x12a4416ull, 0x143af8cull, 0x143e2b2ull, 0x1514c4dull, 0x1515fabull, 0x1516030ull,
-    0x15dc1f7ull, 0x173456eull, 0x17f9d26ull, 0x180f647ull, 0x18bc4f7ull, 0x18bc50dull,
-    0x19084f5ull, 0x1908518ull, 0x1908522ull, 0x190854cull, 0x1a4abcaull, 0x1dbc308ull,
-    0x1f77d4aull, 0x227784bull, 0x2277892ull, 0x2313dadull, 0x2313db7ull, 0x2315d71ull,
-};
+static uint64_t *redirect_sites;
+static size_t redirect_count;
+typedef struct { uint64_t offset; uint8_t bytes[16]; uint8_t size; } LivePatch;
+static LivePatch *live_patches;
+static size_t live_patch_count;
+
+static int by_offset(const void *a, const void *b);
+
+static int hex_nibble(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+static void load_live_sites(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) { perror(path); exit(1); }
+    char line[512];
+    for (int number = 1; fgets(line, sizeof(line), f); ++number) {
+        if (line[0] == '#' || line[0] == '\n') continue;
+        char kind[32], hex[64];
+        unsigned long long off;
+        if (sscanf(line, "%31s %llx", kind, &off) == 2 && !strcmp(kind, "redirect")) {
+            redirect_sites = realloc(redirect_sites, (redirect_count + 1) * sizeof(*redirect_sites));
+            redirect_sites[redirect_count++] = (uint64_t)off;
+        } else if (sscanf(line, "%31s %llx %63s", kind, &off, hex) == 3 && !strcmp(kind, "patch")) {
+            const size_t hlen = strlen(hex);
+            if (!hlen || (hlen & 1) || hlen > 32) {
+                fprintf(stderr, "%s:%d: invalid patch byte length\n", path, number);
+                exit(1);
+            }
+            LivePatch p = {.offset = (uint64_t)off, .size = (uint8_t)(hlen / 2)};
+            for (size_t i = 0; i < p.size; ++i) {
+                const int hi = hex_nibble(hex[i * 2]), lo = hex_nibble(hex[i * 2 + 1]);
+                if (hi < 0 || lo < 0) {
+                    fprintf(stderr, "%s:%d: invalid hex byte\n", path, number);
+                    exit(1);
+                }
+                p.bytes[i] = (uint8_t)((hi << 4) | lo);
+            }
+            live_patches = realloc(live_patches, (live_patch_count + 1) * sizeof(*live_patches));
+            live_patches[live_patch_count++] = p;
+        } else {
+            fprintf(stderr, "%s:%d: expected 'redirect <off>' or 'patch <off> <hex>'\n", path, number);
+            exit(1);
+        }
+    }
+    fclose(f);
+    if (redirect_count) qsort(redirect_sites, redirect_count, sizeof(*redirect_sites), by_offset);
+    if (live_patch_count) qsort(live_patches, live_patch_count, sizeof(*live_patches), by_offset);
+}
+
 static int is_redirect_site(uint64_t off, int *disp_at) {
-    if (snippet_mode || !base) return 0;
-    size_t lo = 0, hi = sizeof(redirect_sites) / sizeof(redirect_sites[0]);
+    if (snippet_mode || !base || !redirect_count) return 0;
+    size_t lo = 0, hi = redirect_count;
     while (lo < hi) {
         const size_t mid = (lo + hi) / 2;
         if (redirect_sites[mid] == off) {
@@ -541,22 +593,6 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
     const int m = in->mnemonic;
     const BbOp *d = &in->op[0], *s = &in->op[1];
     Str a, b, w;
-    if (!snippet_mode && base) {
-        if (off == 0x21d72f0ull) {
-            emit("if (*(const volatile uint8_t *)(uintptr_t)(B + 0x21d72f0ull) == 0x31) { r[RSI] = 0; } "
-                 "else { r[RSI] = (uint32_t)%s((0xd8ull + r[RBX]), 4); }\n", ld_fn(0, 0));
-            return 1;
-        }
-        if (off == 0x21d7bbcull) {
-            emit("if (*(const volatile uint8_t *)(uintptr_t)(B + 0x21d7bbcull) == 0xe9 || " COND ") goto L_21d7ca0;\n", 4);
-            return 1;
-        }
-        if (off == 0x229faaeull) {
-            emit("if (*(const volatile uint8_t *)(uintptr_t)(B + 0x229faa8ull) == 0xc7) { %s((0xacull + r[RBX]), 4, 0); } "
-                 "else { %s((0xacull + r[RBX]), 4, (r[RAX] & 0xffffffffull)); }\n", st_fn(0), st_fn(0));
-            return 1;
-        }
-    }
     if (!in->lock && translate_string(in)) return 1;
     if (in->rep || in->repne) return 0;
     if (in->lock || m == M(XADD) || m == M(CMPXCHG)) return translate_atomic(off, in);
@@ -2401,6 +2437,79 @@ static int falls_to(const Insn *list, size_t count, size_t i, Range f) {
     return bsearch(&next, list, count, sizeof(*list), by_offset) ? 1 : 2;
 }
 
+typedef struct {
+    const LivePatch *patch;
+    size_t start_idx;
+    int diff_idx;
+    Insn insns[16];
+    size_t count;
+    int falls_to_end;
+} ActivePatch;
+
+static int decode_live_patch(Range f, const Insn *list, size_t list_count,
+                             const uint64_t *targets, size_t target_count,
+                             const LivePatch *p, ActivePatch *out_ap) {
+    const uint64_t pend = p->offset + p->size;
+    if (p->offset < f.start || pend > f.end || pend > image_end) return 0;
+    size_t idx = 0;
+    while (idx < list_count && list[idx].off < p->offset) ++idx;
+    if (idx == list_count || list[idx].off != p->offset) return 0;
+    /* Original instructions must cleanly span [p->offset, pend). */
+    uint64_t cursor = p->offset;
+    for (size_t k = idx; k < list_count && cursor < pend; ++k) {
+        if (list[k].off != cursor) return 0;
+        cursor += list[k].in.length;
+    }
+    if (cursor != pend) return 0;
+    /* Reject if any branch target falls strictly inside the patched range. */
+    for (size_t k = 0; k < target_count; ++k)
+        if (targets[k] > p->offset && targets[k] < pend) return 0;
+    uint8_t orig[16];
+    memcpy(orig, (const void *)(uintptr_t)(base + p->offset), p->size);
+    int diff_idx = -1;
+    for (int k = 0; k < p->size; ++k) {
+        if (p->bytes[k] != orig[k]) { diff_idx = k; break; }
+    }
+    if (diff_idx < 0) return 0;
+    /* Temporarily place patch bytes, decode with uncached blocks, then restore original bytes. */
+    memcpy((void *)(uintptr_t)(base + p->offset), p->bytes, p->size);
+    memset(out_ap, 0, sizeof(*out_ap));
+    out_ap->patch = p;
+    out_ap->start_idx = idx;
+    out_ap->diff_idx = diff_idx;
+    uint64_t at = p->offset;
+    int ok = 1, ended = 0;
+    while (at < pend && !ended) {
+        BbBlock *blk = bbcpu_block_uncached(base + at);
+        if (!blk || !blk->count) { free(blk); ok = 0; break; }
+        for (uint32_t i = 0; i < blk->count && at < pend && !ended; ++i) {
+            const BbInsn *in = &blk->insn[i];
+            if (at + in->length > pend || out_ap->count == 16) { ok = 0; break; }
+            out_ap->insns[out_ap->count++] = (Insn){at, *in};
+            const int m = in->mnemonic, cc = cc_of(m);
+            if (((cc >= 0 && cc < 16) || m == M(JMP)) && in->op[0].type == OP_IMM) {
+                const uint64_t t = at + (uint64_t)in->op[0].disp;
+                if (t > p->offset && t < pend) { ok = 0; break; }
+                if (t >= f.start && t < f.end && !bsearch(&t, list, list_count, sizeof(*list), by_offset)) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (!falls_through(at, in)) ended = 1;
+            at += in->length;
+        }
+        free(blk);
+        if (!ok) break;
+    }
+    memcpy((void *)(uintptr_t)(base + p->offset), orig, p->size);
+    if (!ok || !out_ap->count) return 0;
+    out_ap->falls_to_end = !ended && at == pend;
+    if (out_ap->falls_to_end && pend < f.end && !bsearch(&pend, list, list_count, sizeof(*list), by_offset)) {
+        return 0;
+    }
+    return 1;
+}
+
 static void generate(Function fn, uint64_t *stats) {
     size_t count;
     Insn *list = decode(fn, &count);
@@ -2408,7 +2517,7 @@ static void generate(Function fn, uint64_t *stats) {
     /* Labels only where a direct jump goes (and the entry), or everywhere in a function with a
      * computed jump: every other address an indirect jump or an interpreted branch reaches goes
      * back to the translator (L_dispatch). */
-    uint64_t *targets = malloc((2 * count + 1 + table_target_count) * sizeof(*targets));
+    uint64_t *targets = malloc((2 * count + 1 + table_target_count + live_patch_count * 17) * sizeof(*targets));
     size_t target_count = 0;
     targets[target_count++] = f.start;
     /* Up to 1000 instructions: a label everywhere in a larger function made clang's -O2 run for
@@ -2431,12 +2540,34 @@ static void generate(Function fn, uint64_t *stats) {
         }
     }
     qsort(targets, target_count, sizeof(*targets), by_offset);
+    ActivePatch *active_patches = NULL;
+    size_t active_patch_count = 0;
+    if (!snippet_mode && base && live_patch_count) {
+        for (size_t p = 0; p < live_patch_count; ++p) {
+            if (live_patches[p].offset < f.start || live_patches[p].offset + live_patches[p].size > f.end) continue;
+            ActivePatch ap;
+            if (!decode_live_patch(f, list, count, targets, target_count, &live_patches[p], &ap)) continue;
+            active_patches = realloc(active_patches, (active_patch_count + 1) * sizeof(*active_patches));
+            active_patches[active_patch_count++] = ap;
+            const uint64_t pend = ap.patch->offset + ap.patch->size;
+            if (ap.falls_to_end && pend < f.end) targets[target_count++] = pend;
+            for (size_t k = 0; k < ap.count; ++k) {
+                const BbInsn *in = &ap.insns[k].in;
+                const int cc = cc_of(in->mnemonic);
+                if (((cc >= 0 && cc < 16) || in->mnemonic == M(JMP)) && in->op[0].type == OP_IMM) {
+                    const uint64_t t = ap.insns[k].off + (uint64_t)in->op[0].disp;
+                    if (t >= f.start && t < f.end) targets[target_count++] = t;
+                }
+            }
+        }
+        if (active_patch_count) qsort(targets, target_count, sizeof(*targets), by_offset);
+    }
     emit("\n/* 0x%" PRIx64 ", %" PRIu64 " bytes, %zu instructions%s%s */\n", fn.offset, fn.size, count,
          annotation(fn.offset) ? ": " : "", annotation(fn.offset) ? annotation(fn.offset) : "");
     /* Per-function ordering (BB_RECOMP_TSO=sync): full TSO in sync functions, Fios2, atomics, and
      * functions calling sync imports; relaxed elsewhere (immutable .rodata is always plain). */
     if (!snippet_mode && tso_sync) {
-        int ord = fn.offset >= 0x5600000ull || is_sync_annotation(annotation(fn.offset));
+        int ord = is_extra_exec_segment(fn.offset) || is_sync_annotation(annotation(fn.offset));
         for (size_t i = 0; i < count && !ord; ++i) {
             const BbInsn *in = &list[i].in;
             if (in->lock || in->mnemonic == M(MFENCE) || in->mnemonic == M(PAUSE) ||
@@ -2482,6 +2613,29 @@ static void generate(Function fn, uint64_t *stats) {
         starts[i] = ftell(out) - body;
         if (bsearch(&x->off, targets, target_count, sizeof(*targets), by_offset)) emit("L_%" PRIx64 ": ", x->off);
         if (trace_points) emit("RC_VOUT c->flags = fl; rc->trace(0x%" PRIx64 ", r, c); ", x->off);
+        for (size_t ap_i = 0; ap_i < active_patch_count; ++ap_i) {
+            const ActivePatch *ap = &active_patches[ap_i];
+            if (ap->start_idx != i) continue;
+            const long pmark = ftell(out);
+            const uint64_t pend = ap->patch->offset + ap->patch->size;
+            emit("if (*(const volatile uint8_t *)(uintptr_t)(B + 0x%" PRIx64 "ull) == 0x%02x) { ",
+                 ap->patch->offset + (uint64_t)ap->diff_idx, ap->patch->bytes[ap->diff_idx]);
+            int ok = 1;
+            for (size_t k = 0; k < ap->count; ++k) {
+                uint64_t pstats[3] = {0, 0, 0};
+                if (!translate(f, ap->insns[k].off, &ap->insns[k].in, pstats)) { ok = 0; break; }
+            }
+            if (ok) {
+                if (ap->falls_to_end) {
+                    if (pend < f.end) emit("goto L_%" PRIx64 "; ", pend);
+                    else emit("{ dn = B + 0x%" PRIx64 "ull; goto L_dispatch; } ", f.end);
+                }
+                emit("}\n");
+            } else {
+                fseek(out, pmark, SEEK_SET);
+            }
+            break;
+        }
         ++stats[2];
         const long mark = ftell(out);
         if (translate(f, x->off, &x->in, stats)) {
@@ -2600,6 +2754,7 @@ static void generate(Function fn, uint64_t *stats) {
     emit("    if ((dn - B >= 0x%" PRIx64 "ull && dn - B < 0x%" PRIx64 "ull) || r[RSP] != entry_rsp) rc->bail(c, entry_rsp); /* the translator */\n", f.start, f.end);
     emit("    else rc->tail(c); /* out of the function, the stack as at its entry: a tail call */\n}\n");
     if (trace_points) emit("#undef RC_VOUT\n");
+    free(active_patches);
     free(live_in);
     free(dirty_in);
     free(mask);
@@ -2680,6 +2835,7 @@ int main(int argc, char **argv) {
         direct_imports = !(di_env && di_env[0] == '0');
     }
     if (getenv("BB_RECOMP_ANNOTATIONS") && *getenv("BB_RECOMP_ANNOTATIONS")) load_annotations(getenv("BB_RECOMP_ANNOTATIONS"));
+    if (getenv("BB_RECOMP_LIVE_SITES") && *getenv("BB_RECOMP_LIVE_SITES")) load_live_sites(getenv("BB_RECOMP_LIVE_SITES"));
     /* OFFSET... or @LIST (one offset a line). */
     size_t capacity = (size_t)argc;
     functions = calloc(capacity, sizeof(*functions));
