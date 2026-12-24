@@ -100,8 +100,9 @@ again only the files whose C changed:
   it. A division that faults runs in the interpreter, as does anything else, one instruction at a
   time, so the output is complete from the start.
 - Jump tables become a `switch` over their cases: the compilers' forms with the bound checked by
-  `ja` to the default or `jbe` to the table, up to 32 instructions before the jump, and an index
-  copied before or after the check. Any other indirect jump to an unknown place goes back to the
+  `ja` to the default or `jbe` to the table, the check nearest the table load in address order
+  among the 96 instructions before the jump (a check further away can belong to another switch
+  on the same register), and an index copied before or after the check. Any other indirect jump to an unknown place goes back to the
   translator; a jump out of the function is a tail call.
 - Decoding follows the code from the entry and stops after calls that never return
   (`__stack_chk_fail`, `abort`, `exit`, `_exit`), so the data after them (often a jump table) is

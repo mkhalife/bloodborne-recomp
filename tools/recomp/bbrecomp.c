@@ -2111,21 +2111,21 @@ static int jump_table(Function fn, const Insn *list, size_t n, uint64_t *work, s
     uint64_t table = 0, entries = 0;
     int tr = t; /* the register the table's address was in: T, or what T was copied from */
     uint64_t best_cmp_off = 0, best_copy_off = 0, copy_entries = 0, fb_entries = 0;
-    for (size_t k = a - 1; k-- > 0;) { /* nearest valid cmp in address order before the table load */
+    /* The bound: the valid cmp nearest the table load in address order, among the 96 instructions
+     * decoded before the jmp; a cmp further away can belong to another switch on the same register. */
+    for (size_t k = a - 1; k-- > 0 && k + 96 > n;) {
         const Insn *x = &list[k];
-        if (k + 96 > n) {
-            if (!table && x->in.mnemonic == M(LEA) && x->in.op[0].type == OP_REG && x->in.op[0].reg == tr &&
-                x->in.op[1].base == 0xfe && x->in.op[1].index == 0xff)
-                table = x->off + x->in.length + (uint64_t)x->in.op[1].disp;
-            else if (!table && x->in.mnemonic == M(MOV) && gpr(&x->in.op[0]) && x->in.op[0].reg == tr &&
-                     x->in.op[0].size == 8 && gpr(&x->in.op[1]) && x->in.op[1].size == 8)
-                tr = x->in.op[1].reg;
-        }
+        if (!table && x->in.mnemonic == M(LEA) && x->in.op[0].type == OP_REG && x->in.op[0].reg == tr &&
+            x->in.op[1].base == 0xfe && x->in.op[1].index == 0xff)
+            table = x->off + x->in.length + (uint64_t)x->in.op[1].disp;
+        else if (!table && x->in.mnemonic == M(MOV) && gpr(&x->in.op[0]) && x->in.op[0].reg == tr &&
+                 x->in.op[0].size == 8 && gpr(&x->in.op[1]) && x->in.op[1].size == 8)
+            tr = x->in.op[1].reg;
         if (k + 1 < n && x->in.mnemonic == M(CMP) &&
             x->in.op[0].type == OP_REG && x->in.op[0].reg == index && x->in.op[1].type == OP_IMM &&
             (list[k + 1].in.mnemonic == M(JNBE) || list[k + 1].in.mnemonic == M(JBE))) {
             const uint64_t cand = (uint64_t)x->in.op[1].disp + 1;
-            if (!fb_entries && k + 96 > n) fb_entries = cand;
+            if (!fb_entries) fb_entries = cand;
             if (x->off < list[a - 1].off) {
                 const uint64_t bt = list[k + 1].off + (uint64_t)list[k + 1].in.op[0].disp;
                 const int valid = list[k + 1].in.mnemonic == M(JNBE)
@@ -2139,9 +2139,10 @@ static int jump_table(Function fn, const Insn *list, size_t n, uint64_t *work, s
         }
     }
     /* Also: cmp R, N, then flag-free moves (the index copied from R: mov I, R), then ja/jbe
-     * (clang interleaves the stores of the case's common code). Pick nearest valid in address order. */
+     * (clang interleaves the stores of the case's common code). Pick nearest valid in address order,
+     * within the same window. */
     uint64_t fb_copy_entries = 0;
-    for (size_t k = a - 1; !entries && k-- > 0;) {
+    for (size_t k = a - 1; !entries && k-- > 0 && k + 96 > n;) {
         if (list[k].in.mnemonic != M(JNBE) && list[k].in.mnemonic != M(JBE)) continue;
         int from = -1; /* the register the bound applies to */
         uint64_t cand = 0, cmp_off = 0;
@@ -2182,6 +2183,7 @@ static int jump_table(Function fn, const Insn *list, size_t n, uint64_t *work, s
                 ok = 1;
                 break;
             }
+            if (xm == M(CMP) || xm == M(TEST) || xm == M(BT)) continue; /* read only: flags */
             if (x->count && gpr(&x->op[0]) && (x->op[0].reg == index || x->op[0].reg == from)) break;
         }
         if (!ok) continue;
