@@ -228,7 +228,9 @@ static void load_live_sites(const char *path) {
     if (!f) { perror(path); exit(1); }
     char line[512];
     for (int number = 1; fgets(line, sizeof(line), f); ++number) {
-        if (line[0] == '#' || line[0] == '\n') continue;
+        const char *t = line;
+        while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') ++t;
+        if (!*t || *t == '#') continue; /* blank (also CRLF or spaces only) or a comment */
         char kind[32], hex[64];
         unsigned long long off;
         if (sscanf(line, "%31s %llx", kind, &off) == 2 && !strcmp(kind, "redirect")) {
@@ -277,6 +279,17 @@ static int is_redirect_site(uint64_t off, int *disp_at) {
     }
     return 0;
 }
+/* A rip-relative operand read from immutable .rodata: plain loads are enough. Not at a live
+ * redirect site, whose target the runtime may move to writable memory. */
+static int rip_ro(uint64_t off, const BbInsn *in, const BbOp *op) {
+    return op->base == 0xfe && !is_redirect_site(off, NULL) && is_ro_offset(off + in->length + (uint64_t)op->disp);
+}
+/* The vector load for a memory operand: in a relaxed function a live redirect site still needs a
+ * volatile load (rc_vld_live); ordered functions use the ordered load, which is volatile too. */
+static const char *vld_op_fn(uint64_t off, const BbInsn *in, const BbOp *op) {
+    if (!func_ordered && op->base == 0xfe && is_redirect_site(off, NULL)) return "rc_vld_live";
+    return vld_fn(rip_ro(off, in, op));
+}
 
 /* The address of a memory operand (image offsets for rip-relative); 0: not translatable. */
 static int address(uint64_t off, const BbInsn *in, const BbOp *op, Str *s, int *stack) {
@@ -287,7 +300,7 @@ static int address(uint64_t off, const BbInsn *in, const BbOp *op, Str *s, int *
     if (op->base == 0xfe && is_redirect_site(off, &disp_at)) {
         pending_redir_site = ((off + (uint64_t)disp_at) << 8) | 4u;
         n += (size_t)snprintf(text + n, sizeof(text) - n,
-                              "((B + 0x%" PRIx64 "ull) + (uint64_t)(int64_t)rc_ld_disp32(B + 0x%" PRIx64 "ull))",
+                              "((B + 0x%" PRIx64 "ull) + (uint64_t)(int64_t)(int32_t)rc_ld_plain(B + 0x%" PRIx64 "ull, 4))",
                               off + in->length, off + (uint64_t)disp_at);
     } else if (op->base == 0xfe) {
         n += (size_t)snprintf(text + n, sizeof(text) - n, "(B + 0x%" PRIx64 "ull)", off + in->length + (uint64_t)op->disp);
@@ -320,9 +333,7 @@ static int read_op(uint64_t off, const BbInsn *in, const BbOp *op, int size, Str
         Str a;
         int stack;
         if (!address(off, in, op, &a, &stack)) return 0;
-        const int live_redir = op->base == 0xfe && is_redirect_site(off, NULL);
-        const int ro = !live_redir && op->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)op->disp);
-        *v = str("%s(%s, %d)", live_redir ? "rc_ld_plain" : ld_fn(stack, ro), a.s, op->size);
+        *v = str("%s(%s, %d)", ld_fn(stack, rip_ro(off, in, op)), a.s, op->size); /* volatile unless ro */
         return 1;
     }
     return 0;
@@ -900,9 +911,7 @@ static int vread(uint64_t off, const BbInsn *in, const BbOp *op, Str *v) {
         Str a;
         int stack;
         if (!address(off, in, op, &a, &stack)) return 0;
-        const int live_redir = op->base == 0xfe && is_redirect_site(off, NULL);
-        const int ro = !live_redir && op->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)op->disp);
-        *v = str("%s(%s, %d)", live_redir ? "rc_vld_live" : vld_fn(ro), a.s, op->size);
+        *v = str("%s(%s, %d)", vld_op_fn(off, in, op), a.s, op->size);
         return 1;
     }
     if (gpr(op)) {
@@ -993,9 +1002,7 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
             Str ad;
             int stack;
             if (!address(off, in, src, &ad, &stack)) return 0;
-            const int live_redir = src->base == 0xfe && is_redirect_site(off, NULL);
-            const int ro = !live_redir && src->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)src->disp);
-            const char *fn = live_redir ? "rc_vld_live" : vld_fn(ro);
+            const char *fn = vld_op_fn(off, in, src);
             if (in->vex) emit("rc_vset(&xmm[%d], %s(%s, %d), 16, 1);\n", d->reg, fn, ad.s, bytes);
             else emit("{ const BbVec rr = %s(%s, %d); memcpy(xmm[%d].b, rr.b, 16); }\n", fn, ad.s, bytes, d->reg);
             return 1;
@@ -1412,8 +1419,7 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
         if (!vreg(d) || last->type != OP_MEM || !vread(off, in, in->count == 3 ? &in->op[1] : d, &a) ||
             !address(off, in, last, &ad, &stack) || !vwrite(off, in, d, "rr", 16, &s)) return 0;
         {
-            const int ro = last->base == 0xfe && is_ro_offset(off + in->length + (uint64_t)last->disp);
-            emit("{ BbVec rr = %s; rr.q[%d] = %s(%s, 8); %s }\n", a.s, high, ld_fn(stack, ro), ad.s, s.s);
+            emit("{ BbVec rr = %s; rr.q[%d] = %s(%s, 8); %s }\n", a.s, high, ld_fn(stack, rip_ro(off, in, last)), ad.s, s.s);
         }
         return 1;
     }
@@ -2468,7 +2474,6 @@ static int falls_to(const Insn *list, size_t count, size_t i, Range f) {
 typedef struct {
     const LivePatch *patch;
     size_t start_idx;
-    int diff_idx;
     Insn insns[16];
     size_t count;
     int falls_to_end;
@@ -2504,7 +2509,6 @@ static int decode_live_patch(Range f, const Insn *list, size_t list_count,
     memset(out_ap, 0, sizeof(*out_ap));
     out_ap->patch = p;
     out_ap->start_idx = idx;
-    out_ap->diff_idx = diff_idx;
     uint64_t at = p->offset;
     int ok = 1, ended = 0;
     while (at < pend && !ended) {
@@ -2676,8 +2680,13 @@ static void generate(Function fn, uint64_t *stats) {
             if (ap->start_idx != i) continue;
             const long pmark = ftell(out);
             const uint64_t pend = ap->patch->offset + ap->patch->size;
-            emit("if (*(const volatile uint8_t *)(uintptr_t)(B + 0x%" PRIx64 "ull) == 0x%02x) { ",
-                 ap->patch->offset + (uint64_t)ap->diff_idx, ap->patch->bytes[ap->diff_idx]);
+            /* Every byte of the patch is compared: variants at one offset may share their first
+             * differing byte, and only the full bytes say which one the runtime applied. */
+            emit("if (");
+            for (unsigned k = 0; k < ap->patch->size; ++k)
+                emit("%s*(const volatile uint8_t *)(uintptr_t)(B + 0x%" PRIx64 "ull) == 0x%02x", k ? " && " : "",
+                     ap->patch->offset + (uint64_t)k, ap->patch->bytes[k]);
+            emit(") { ");
             int ok = 1;
             for (size_t k = 0; k < ap->count; ++k) {
                 uint64_t pstats[3] = {0, 0, 0};
