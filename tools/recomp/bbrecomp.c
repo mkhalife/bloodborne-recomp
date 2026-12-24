@@ -42,15 +42,6 @@ static int is_ro_offset(uint64_t off) {
         if (off >= segments[i].start && off < segments[i].end) return !segments[i].writable;
     return 0;
 }
-static int is_extra_exec_segment(uint64_t off) {
-    int seen_exec = 0;
-    for (int i = 0; i < segment_count; ++i) {
-        if (!segments[i].exec) continue;
-        if (seen_exec && off >= segments[i].start && off < segments[i].end) return 1;
-        seen_exec = 1;
-    }
-    return 0;
-}
 
 static int tso_sync;
 static int direct_imports;
@@ -434,40 +425,6 @@ static void load_annotations(const char *path) {
 static int by_offset(const void *a, const void *b);
 static int is_recompiled(uint64_t t) {
     return recompiled && bsearch(&t, recompiled, function_count, sizeof(*recompiled), by_offset) != NULL;
-}
-static int contains_ci(const char *hay, const char *needle) {
-    if (!hay) return 0;
-    const size_t nlen = strlen(needle);
-    for (const char *p = hay; *p; ++p) {
-        size_t i = 0;
-        while (i < nlen && p[i]) {
-            const char a = (p[i] >= 'A' && p[i] <= 'Z') ? (char)(p[i] + 32) : p[i];
-            if (a != needle[i]) break;
-            ++i;
-        }
-        if (i == nlen) return 1;
-    }
-    return 0;
-}
-static int is_sync_annotation(const char *name) {
-    if (!name) return 0;
-    static const char *const keys[] = {
-        "mutex", "lock", "semaphore", "condition", "atomic", "signal", "spin",
-        "barrier", "queue", "deque", "job", "task", "thread", "worker", "async",
-        "fios", "glyph", "font", "scaleform", "heap", "alloc"
-    };
-    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
-        if (contains_ci(name, keys[i])) return 1;
-    return 0;
-}
-static int is_sync_import(const char *name) {
-    if (!name) return 0;
-    if (!strncmp(name, "pthread_mutex_", 14) || !strncmp(name, "pthread_cond_", 13) ||
-        !strncmp(name, "pthread_rwlock_", 15) || !strncmp(name, "scePthread", 10))
-        return 1;
-    if (!strncmp(name, "sceKernel", 9) && (strstr(name, "Sema") || strstr(name, "EventFlag")))
-        return 1;
-    return 0;
 }
 
 typedef enum {
@@ -1991,6 +1948,44 @@ static int translate_bits(uint64_t off, const BbInsn *in) {
  * jumps and branches inside the function (data between them, such as jump tables, is never decoded;
  * a place only an indirect jump reaches goes back to the translator). Sorted by offset. */
 typedef struct { uint64_t off; BbInsn in; } Insn;
+/* Instructions that need no cross-thread ordering: every memory access is to the function's own
+ * stack frame (rsp plus a constant, with rsp never copied and no stack slot's address taken) or
+ * to immutable .rodata that no live redirect retargets. Anything else may be shared and keeps
+ * x86-TSO ordering. */
+static int relaxed_safe(const Insn *list, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const BbInsn *in = &list[i].in;
+        const int m = in->mnemonic;
+        if (in->lock || m == M(MFENCE) || m == M(XCHG)) return 0;
+        switch (m) { /* memory reached through registers that are not listed as operands */
+        case M(MOVSB): case M(MOVSW): case M(MOVSD): case M(MOVSQ):
+        case M(STOSB): case M(STOSW): case M(STOSD): case M(STOSQ):
+        case M(LODSB): case M(LODSW): case M(LODSD): case M(LODSQ):
+        case M(CMPSB): case M(CMPSW): case M(CMPSD): case M(CMPSQ):
+        case M(SCASB): case M(SCASW): case M(SCASD): case M(SCASQ):
+        case M(MASKMOVDQU): case M(VMASKMOVDQU): case M(XLAT):
+            return 0;
+        case M(NOP): case M(ENDBR64):
+            continue; /* memory operands that are never accessed */
+        default: break;
+        }
+        for (int k = 0; k < in->count && k < 5; ++k) {
+            const BbOp *op = &in->op[k];
+            if (op->type == OP_REG && op->kind == RK_GPR && op->reg == RSP &&
+                (k > 0 || !(m == M(SUB) || m == M(ADD) || m == M(AND)))) return 0; /* rsp copied or replaced */
+            if (op->type == OP_AGEN) { /* lea: no access, but a stack slot's address escapes */
+                if (op->base == RSP || op->index == RSP) return 0;
+                continue;
+            }
+            if (op->type != OP_MEM) continue;
+            if (op->segment) return 0;
+            if (op->base == RSP && op->index == 0xff) continue;
+            if (op->index == 0xff && rip_ro(list[i].off, in, op)) continue;
+            return 0;
+        }
+    }
+    return 1;
+}
 static int insn_order(const void *a, const void *b) {
     const uint64_t x = ((const Insn *)a)->off, y = ((const Insn *)b)->off;
     return x < y ? -1 : x > y;
@@ -2611,24 +2606,13 @@ static void generate(Function fn, uint64_t *stats) {
     }
     emit("\n/* 0x%" PRIx64 ", %" PRIu64 " bytes, %zu instructions%s%s */\n", fn.offset, fn.size, count,
          annotation(fn.offset) ? ": " : "", annotation(fn.offset) ? annotation(fn.offset) : "");
-    /* Per-function ordering (BB_RECOMP_TSO=sync): full TSO in sync functions, Fios2, atomics, and
-     * functions calling sync imports; relaxed elsewhere (immutable .rodata is always plain). */
-    if (!snippet_mode && tso_sync) {
-        int ord = is_extra_exec_segment(fn.offset) || is_sync_annotation(annotation(fn.offset));
-        for (size_t i = 0; i < count && !ord; ++i) {
-            const BbInsn *in = &list[i].in;
-            if (in->lock || in->mnemonic == M(MFENCE) || in->mnemonic == M(PAUSE) ||
-                (in->mnemonic == M(XCHG) && (in->op[0].type == OP_MEM || in->op[1].type == OP_MEM))) {
-                ord = 1;
-            } else if ((in->mnemonic == M(CALL) || in->mnemonic == M(JMP)) && in->op[0].type == OP_IMM) {
-                const uint64_t t = list[i].off + (uint64_t)in->op[0].disp;
-                if (is_sync_import(import_name(t))) ord = 1;
-            }
-        }
-        func_ordered = ord;
-    } else {
-        func_ordered = 1;
-    }
+    /* Per-function ordering (BB_RECOMP_TSO=sync): every function keeps x86 ordering unless
+     * relaxed_safe() shows it touches only its own unescaped stack frame and immutable .rodata.
+     * Synchronizing through plain movs (C++ acquire/release on x86) cannot be seen in the code,
+     * so a function is never relaxed for lacking lock prefixes, fences or sync calls. */
+    func_ordered = snippet_mode || !tso_sync || !relaxed_safe(list, count);
+    for (size_t ap_i = 0; ap_i < active_patch_count && !func_ordered; ++ap_i) /* patched code runs here too */
+        if (!relaxed_safe(active_patches[ap_i].insns, active_patches[ap_i].count)) func_ordered = 1;
     if (!snippet_mode) { if (func_ordered) ++ordered_funcs; else ++relaxed_funcs; }
     /* Vector registers in locals: the ones the instructions name (non-VEX blendv reads xmm0). */
     vused = 0;

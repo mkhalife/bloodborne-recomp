@@ -667,7 +667,9 @@ three alternating pairs.
 the translator's 407%, about 33 points under the ordered library. Those points are the ordering of
 ordinary accesses. Neither the frame (no gain) nor the vector barriers (about 2%) hold them, which
 leaves the scalar accesses to shared memory, where no analysis in the generator can tell which ones
-another thread reads.
+another thread reads. `BB_RECOMP_TSO=sync` (off by default) therefore relaxes only functions whose
+every access is to their own frame (rsp plus a constant, rsp never copied, no stack address taken)
+or to immutable `.rodata`, live patches included; every other function keeps x86 ordering.
 
 **Open:** the calls that still go into the translator (9,400 a second in Iosefka's Clinic, from 69,600 before
 the jump-table rules and the host C library calls: nearly all the game's operator new and delete,
