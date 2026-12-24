@@ -116,9 +116,14 @@ again only the files whose C changed:
   as well.
 
 The game loads the library (`BB_RECOMP_LIB`) after its patches: a function whose code changed since
-it was generated (a game patch, a hook inside it: `bbcpu_recomp_hash`) stays with the translator,
-and so does one holding code the runtime rewrites while the game runs (`bbcpu_recomp_exclude`: the
-live effect switches). A function whose only change is one of the runtime's hooks at its entry (a
+it was generated (a game patch, a hook inside it: `bbcpu_recomp_hash`) stays with the translator.
+Live redirect and effect-switch sites registered with `bbcpu_recomp_allow_patch` hash their
+original bytes, so their functions stay recompiled when the library's `bb_recomp_live_sites`
+manifest (written by `bbrecomp` from the candidate list `BB_RECOMP_LIVE_SITES` names) lists the
+site and the rest of the function still matches; functions holding excluded sites
+(`bbcpu_recomp_exclude`, such as with `BB_HOT_RECOMP=0`, or sites omitted from the manifest or
+rejected at registration) stay with the translator. A function whose only change is one of the
+runtime's hooks at its entry (a
 jump to a stub `int3; the replaced instructions; jmp back`, checked byte for byte, with the hash of
 the function with those instructions put back) stays recompiled: a wrapper of its own runs the
 trap handlers, as the int3 would, then the recompiled function (19 such functions with the render
