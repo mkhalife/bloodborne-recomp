@@ -454,12 +454,13 @@ static DirectImportKind direct_import_kind(const char *name) {
         !strcmp(name, "scePthreadRwlockTryrdlock") || !strcmp(name, "scePthreadRwlockTrywrlock") ||
         !strcmp(name, "scePthreadRwlockUnlock")) return DI_I1_I32;
     if (!strcmp(name, "strlen")) return DI_I1_U64;
-    if (!strcmp(name, "strcmp")) return DI_I2_I32;
+    if (!strcmp(name, "strcmp") || !strcmp(name, "strcasecmp")) return DI_I2_I32;
     if (!strcmp(name, "strchr") || !strcmp(name, "strstr") || !strcmp(name, "wcscpy")) return DI_I2_U64;
     if (!strcmp(name, "strncmp") || !strcmp(name, "memcmp") || !strcmp(name, "wcsncmp")) return DI_I3_I32;
     if (!strcmp(name, "memcpy") || !strcmp(name, "memset") || !strcmp(name, "memmove") ||
+        !strcmp(name, "memchr") || !strcmp(name, "strncpy") ||
         !strcmp(name, "wmemcpy") || !strcmp(name, "wmemset") || !strcmp(name, "wmemmove") ||
-        !strcmp(name, "wcsncpy")) return DI_I3_U64;
+        !strcmp(name, "wmemchr") || !strcmp(name, "wcsncpy")) return DI_I3_U64;
     if (!strcmp(name, "expf") || !strcmp(name, "exp2f") || !strcmp(name, "tanf") ||
         !strcmp(name, "tanhf") || !strcmp(name, "atanf") || !strcmp(name, "asinf") ||
         !strcmp(name, "acosf")) return DI_F1;
