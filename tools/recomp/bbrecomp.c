@@ -45,6 +45,8 @@ static int is_ro_offset(uint64_t off) {
 
 static int tso_sync;
 static int direct_imports;
+static int dead_flags_enabled = 1;
+static uint64_t flag_writes_total, flag_writes_killed;
 static int func_ordered = 1;
 static uint64_t ordered_funcs, relaxed_funcs;
 static const char *ld_fn(int stack, int ro) {
@@ -540,7 +542,7 @@ static int falls_through(uint64_t off, const BbInsn *in) {
 static void jump(Range f, uint64_t t, int unconditional) {
     if (t >= f.start && t < f.end) emit("goto L_%" PRIx64 ";", t);
     else if (is_recompiled(t))
-        emit("{ extern RcFn d_%" PRIx64 "; " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; if (r[RSP] == entry_rsp) { if (d_%" PRIx64 ") d_%" PRIx64 "(c); else rc->tail(c); } else rc->bail(c, entry_rsp); return; }", t, t, t, t);
+        emit("{ extern RcFn d_%" PRIx64 "; " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; if (__builtin_expect(r[RSP] == entry_rsp, 1)) { if (__builtin_expect(d_%" PRIx64 " != 0, 1)) d_%" PRIx64 "(c); else rc->tail(c); } else rc->bail(c, entry_rsp); return; }", t, t, t, t);
     else {
         const char *iname = unconditional ? import_name(t) : NULL;
         const uint64_t got = (direct_imports && iname) ? stub_got_offset(t) : 0;
@@ -675,7 +677,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
             emit("const uint64_t a = %s; ", a.s);
         }
         emit("const uint64_t b = %s; const uint64_t v = (a %s b) & 0x%" PRIx64 "ull; ", b.s, op, mask(size));
-        emit("fk = %s; fa = a; fb = b; fr = v; fz = %d; ", kind == 1 ? "FK_ADD" : kind == 2 ? "FK_SUB" : "FK_LOGIC", size);
+        emit("@Ffk = %s; fa = a; fb = b; fr = v; fz = %d; @f ", kind == 1 ? "FK_ADD" : kind == 2 ? "FK_SUB" : "FK_LOGIC", size);
         if (m != M(CMP) && m != M(TEST)) {
             if (d->type == OP_MEM) emit("%s(ea, %d, v);", st_fn(stack), size);
             else {
@@ -702,8 +704,8 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         }
         const char *calc = m == M(INC) ? "a + 1" : m == M(DEC) ? "a - 1" : m == M(NEG) ? "0 - a" : "~a";
         emit("const uint64_t v = (%s) & 0x%" PRIx64 "ull; ", calc, mask(size));
-        if (m == M(INC) || m == M(DEC)) emit("fcf = " COND "; fk = %s; fa = a; fb = 1; fr = v; fz = %d; ", 2, m == M(INC) ? "FK_INC" : "FK_DEC", size);
-        if (m == M(NEG)) emit("fk = FK_SUB; fa = 0; fb = a; fr = v; fz = %d; ", size);
+        if (m == M(INC) || m == M(DEC)) emit("@Ffcf = " COND "; fk = %s; fa = a; fb = 1; fr = v; fz = %d; @f ", 2, m == M(INC) ? "FK_INC" : "FK_DEC", size);
+        if (m == M(NEG)) emit("@Ffk = FK_SUB; fa = 0; fb = a; fr = v; fz = %d; @f ", size);
         if (d->type == OP_MEM) emit("%s(ea, %d, v);", st_fn(stack), size);
         else {
             if (!write_op(off, in, d, "v", &w)) return 0;
@@ -1560,23 +1562,23 @@ static int translate_atomic(uint64_t off, const BbInsn *in) {
         if (!read_op(off, in, src, size, &b)) return 0;
         emit("{ const uint64_t ea = %s; const uint64_t b = %s; uint64_t a, seen; do a = rc_ld(ea, %d); "
              "while (!rc_cas(ea, %d, a, (a %s b) & 0x%" PRIx64 "ull, &seen)); const uint64_t v = (a %s b) & 0x%" PRIx64 "ull; "
-             "fk = %s; fa = a; fb = b; fr = v; fz = %d; }\n", ad.s, b.s, size, size, op, mk, op, mk,
+             "@Ffk = %s; fa = a; fb = b; fr = v; fz = %d; @f }\n", ad.s, b.s, size, size, op, mk, op, mk,
              m == M(ADD) ? "FK_ADD" : m == M(SUB) ? "FK_SUB" : "FK_LOGIC", size);
         return 1;
     }
     case M(INC): case M(DEC): {
         const char *op = m == M(INC) ? "+" : "-";
-        emit("{ const uint64_t ea = %s; fcf = " COND "; uint64_t a, seen; do a = rc_ld(ea, %d); "
+        emit("{ const uint64_t ea = %s; @Ffcf = " COND "; @f uint64_t a, seen; do a = rc_ld(ea, %d); "
              "while (!rc_cas(ea, %d, a, (a %s 1) & 0x%" PRIx64 "ull, &seen)); const uint64_t v = (a %s 1) & 0x%" PRIx64 "ull; "
-             "fk = %s; fa = a; fb = 1; fr = v; fz = %d; }\n", ad.s, 2, size, size, op, mk, op, mk,
+             "@Ffk = %s; fa = a; fb = 1; fr = v; fz = %d; @f }\n", ad.s, 2, size, size, op, mk, op, mk,
              m == M(INC) ? "FK_INC" : "FK_DEC", size);
         return 1;
     }
     case M(XADD): {
         if (!gpr(src) || !read_op(off, in, src, size, &b) || !write_op(off, in, src, "a", &w)) return 0;
         emit("{ const uint64_t ea = %s; const uint64_t b = %s; uint64_t a, seen; do a = rc_ld(ea, %d); "
-             "while (!rc_cas(ea, %d, a, (a + b) & 0x%" PRIx64 "ull, &seen)); fk = FK_ADD; fa = a; fb = b; "
-             "fr = (a + b) & 0x%" PRIx64 "ull; fz = %d; %s }\n", ad.s, b.s, size, size, mk, mk, size, w.s);
+             "while (!rc_cas(ea, %d, a, (a + b) & 0x%" PRIx64 "ull, &seen)); @Ffk = FK_ADD; fa = a; fb = b; "
+             "fr = (a + b) & 0x%" PRIx64 "ull; fz = %d; @f %s }\n", ad.s, b.s, size, size, mk, mk, size, w.s);
         return 1;
     }
     case M(CMPXCHG): {
@@ -1586,8 +1588,8 @@ static int translate_atomic(uint64_t off, const BbInsn *in) {
             !write_op(off, in, &rax, "seen", &w))
             return 0;
         emit("{ const uint64_t ea = %s; const uint64_t e = (%s) & 0x%" PRIx64 "ull; uint64_t seen; "
-             "const int ok = rc_cas(ea, %d, e, %s, &seen); fk = FK_SUB; fa = e; fb = seen; fr = (e - seen) & 0x%" PRIx64 "ull; "
-             "fz = %d; if (!ok) { %s } }\n", ad.s, e.s, mk, size, b.s, mk, size, w.s);
+             "const int ok = rc_cas(ea, %d, e, %s, &seen); @Ffk = FK_SUB; fa = e; fb = seen; fr = (e - seen) & 0x%" PRIx64 "ull; "
+             "fz = %d; @f if (!ok) { %s } }\n", ad.s, e.s, mk, size, b.s, mk, size, w.s);
         return 1;
     }
     default:
@@ -2384,18 +2386,37 @@ static int sync_index(const char *s, size_t n, size_t *end) {
  * destination); a bare r or xmm is all of them. `kill` (or -1): the register the instruction
  * overwrites whole, if this is its only mention. With `o`, writes the text there with the
  * markers filled in from marker_masks. */
-static void sync_scan(const char *s, size_t n, int kill, FILE *o) {
+static void sync_scan(const char *s, size_t n, int kill, FILE *o, int drop_flags) {
     size_t i = 0, run = 0;
     const size_t first = event_count;
     int kill_mentions = 0;
+    int after_marker = 0;
     while (i < n) {
         if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') { /* comments name instructions and imports */
             i += 2;
             while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
             i += 2;
+            after_marker = 0;
             continue;
         }
         if (s[i] == '@' && i + 1 < n) {
+            if (s[i + 1] == 'F' || s[i + 1] == 'f') {
+                if (o) {
+                    fwrite(s + run, 1, i - run, o);
+                    if (s[i + 1] == 'F' && drop_flags) {
+                        i += 2;
+                        while (i + 1 < n && !(s[i] == '@' && s[i + 1] == 'f')) ++i;
+                        if (i + 1 < n) i += 2;
+                    } else {
+                        i += 2;
+                    }
+                    run = i;
+                } else {
+                    i += 2;
+                }
+                after_marker = 1;
+                continue;
+            }
             const int kind = s[i + 1] == 'S' ? EV_SPILL : s[i + 1] == 'R' ? EV_RELOAD : s[i + 1] == 'r' ? EV_RELOAD_IF : -1;
             if (kind < 0) {
                 fprintf(stderr, "bbrecomp: unknown sync marker @%c\n", s[i + 1]);
@@ -2409,9 +2430,11 @@ static void sync_scan(const char *s, size_t n, int kill, FILE *o) {
             }
             i += 2;
             run = i;
+            after_marker = 1;
             continue;
         }
-        if (!ident_char(s[i]) || (i && ident_char(s[i - 1]))) { ++i; continue; }
+        if (!ident_char(s[i]) || (!after_marker && i && ident_char(s[i - 1]))) { after_marker = 0; ++i; continue; }
+        after_marker = 0;
         size_t j = i;
         while (j < n && ident_char(s[j])) ++j;
         const size_t len = j - i;
@@ -2487,6 +2510,91 @@ static void sync_scan(const char *s, size_t n, int kill, FILE *o) {
         if (events[e].kind == EV_KILL && (kill_mentions != 1 || kill < 0 || memmem(s, n, "if", 2) || memchr(s, '?', n) ||
                                           memchr(s, '@', n) || memmem(s, n, "goto", 4)))
             events[e].kind = EV_USE;
+}
+
+/* Exact arithmetic flag masks for dead-flag elimination (matched strictly to what bbrecomp.c's
+ * emitter reads and unconditionally overwrites, NOT Zydis's undefined bits). */
+static uint16_t flag_written_of(const BbInsn *in) {
+    switch (in->mnemonic) {
+    case M(ADD): case M(SUB): case M(CMP): case M(AND): case M(OR): case M(XOR): case M(TEST):
+    case M(NEG): case M(XADD): case M(CMPXCHG):
+        return (uint16_t)F_ARITH;
+    case M(INC): case M(DEC):
+        return (uint16_t)(F_PF | F_AF | F_ZF | F_SF | F_OF); /* never CF */
+    default:
+        return 0;
+    }
+}
+
+static uint16_t flag_kills_of(const BbInsn *in, int is_interp, int has_patch) {
+    if (is_interp || has_patch || in->rep || in->repne) return 0;
+    const int m = in->mnemonic;
+    const int size = in->op[0].size;
+    switch (m) {
+    case M(ADD): case M(SUB): case M(CMP): case M(AND): case M(OR): case M(XOR): case M(TEST):
+    case M(NEG): case M(XADD): case M(CMPXCHG): case M(ADC): case M(SBB):
+    case M(POPCNT): case M(ANDN): case M(BEXTR): case M(BLSR): case M(BLSI): case M(BLSMSK):
+    case M(PTEST): case M(VPTEST): case M(VTESTPS):
+        return (uint16_t)F_ARITH;
+    case M(INC): case M(DEC):
+        return (uint16_t)(F_PF | F_AF | F_ZF | F_SF | F_OF); /* never CF */
+    case M(BT): case M(BTS): case M(BTR): case M(BTC):
+        return (uint16_t)F_CF;
+    case M(BSF): case M(BSR):
+        return (uint16_t)F_ZF;
+    case M(TZCNT): case M(LZCNT):
+        return (uint16_t)(F_CF | F_ZF);
+    case M(MUL):
+        return (uint16_t)(F_CF | F_OF);
+    case M(IMUL):
+        return (uint16_t)(in->count >= 2 ? (F_CF | F_OF | F_ZF | F_SF | F_PF) : (F_CF | F_OF));
+    case M(SHL): case M(SHR): case M(SAR): {
+        if (in->count > 1 && in->op[1].type != OP_IMM) return 0; /* variable CL: cl==0 leaves flags unchanged */
+        const unsigned count = (in->count > 1 ? (unsigned)in->op[1].disp : 1u) & (size == 8 ? 63u : 31u);
+        return count ? (uint16_t)(F_CF | F_OF | F_ZF | F_SF | F_PF) : 0;
+    }
+    case M(ROL): case M(ROR): {
+        if (in->count > 1 && in->op[1].type != OP_IMM) return 0; /* variable CL: cl==0 leaves flags unchanged */
+        const unsigned count = (in->count > 1 ? (unsigned)in->op[1].disp : 1u) & (size == 8 ? 63u : 31u);
+        return count ? (uint16_t)(F_CF | F_OF) : 0;
+    }
+    default:
+        return 0; /* conservative: DIV/IDIV, COMIS*, calls, returns, unknown ops kill nothing */
+    }
+}
+
+static uint16_t flag_reads_of(Range f, uint64_t off, const BbInsn *in, int is_interp, int has_patch) {
+    if (is_interp || has_patch || in->rep || in->repne) return (uint16_t)F_ARITH;
+    const int m = in->mnemonic;
+    const int cc = cc_of(m);
+    if (cc >= 0) {
+        if (cc < 16 && (in->op[0].type != OP_IMM || off + (uint64_t)in->op[0].disp < f.start || off + (uint64_t)in->op[0].disp >= f.end))
+            return (uint16_t)F_ARITH; /* exiting branch: flags conservatively live-out */
+        static const uint16_t cc_mask[8] = {
+            F_OF, F_CF, F_ZF, F_CF | F_ZF, F_SF, F_PF, F_SF | F_OF, F_ZF | F_SF | F_OF
+        };
+        return (uint16_t)(cc_mask[(cc >> 1) & 7] | (in->freads & F_ARITH));
+    }
+    switch (m) {
+    case M(CALL): case M(RET): case M(SYSCALL): case M(INT): case M(INT3): case M(UD2): case M(HLT):
+    case M(INVALID): case M(PUSHF): case M(PUSHFQ): case M(LAHF): case M(POPF): case M(POPFQ): case M(SAHF):
+    case M(DIV): case M(IDIV):
+    case M(COMISS): case M(VCOMISS): case M(UCOMISS): case M(VUCOMISS):
+    case M(COMISD): case M(VCOMISD): case M(UCOMISD): case M(VUCOMISD):
+        return (uint16_t)F_ARITH;
+    case M(JMP):
+        if (in->op[0].type != OP_IMM) return (uint16_t)F_ARITH;
+        {
+            const uint64_t t = off + (uint64_t)in->op[0].disp;
+            return (t < f.start || t >= f.end) ? (uint16_t)F_ARITH : 0;
+        }
+    case M(ADC): case M(SBB): case M(RCL): case M(RCR): case M(CMC):
+        return (uint16_t)F_CF;
+    case M(INC): case M(DEC):
+        return 0; /* CF flows straight through live_out -> live_in since INC/DEC do not kill CF */
+    default:
+        return (uint16_t)(in->freads & F_ARITH);
+    }
 }
 
 /* The register an instruction overwrites whole (its 32 or 64 bits), or -1. */
@@ -2695,6 +2803,8 @@ static void generate(Function fn, uint64_t *stats) {
     /* The instructions, each from starts[i]; then the copies filled in (register sync). */
     const long body = ftell(out);
     long *starts = malloc((count + 1) * sizeof(*starts));
+    uint8_t *is_interp = calloc(count ? count : 1, 1);
+    uint8_t *has_patch = calloc(count ? count : 1, 1);
     for (size_t i = 0; i < count; ++i) {
         const Insn *x = &list[i];
         starts[i] = ftell(out) - body;
@@ -2703,6 +2813,7 @@ static void generate(Function fn, uint64_t *stats) {
         for (size_t ap_i = 0; ap_i < active_patch_count; ++ap_i) {
             const ActivePatch *ap = &active_patches[ap_i];
             if (ap->start_idx != i) continue;
+            has_patch[i] = 1;
             const long pmark = ftell(out);
             const uint64_t pend = ap->patch->offset + ap->patch->size;
             /* Every byte of the patch is compared: variants at one offset may share their first
@@ -2740,6 +2851,7 @@ static void generate(Function fn, uint64_t *stats) {
             ++stats[0];
         } else {
             fseek(out, mark, SEEK_SET); /* what a translation wrote before it gave up */
+            is_interp[i] = 1;
             emit_interp(x->off, &x->in, 0);
             emit("\n");
         }
@@ -2758,7 +2870,7 @@ static void generate(Function fn, uint64_t *stats) {
     event_count = 0;
     for (size_t i = 0; i < count; ++i) {
         evs[i] = event_count;
-        sync_scan(text + starts[i], (size_t)(starts[i + 1] - starts[i]), sync_kill(&list[i].in), NULL);
+        sync_scan(text + starts[i], (size_t)(starts[i + 1] - starts[i]), sync_kill(&list[i].in), NULL, 0);
     }
     evs[count] = event_count;
     if (trace_points) event(EV_USE, 0xffffu, 0); /* the entry: the trace reads all of r */
@@ -2829,6 +2941,42 @@ static void generate(Function fn, uint64_t *stats) {
     emit("\n    int fk = FK_CPU, fz = 8, fcf = 0;\n    uint64_t fa = 0, fb = 0, fr = 0, dn = 0, fl = c->flags;\n");
     emit("    const uint64_t entry_rsp = r[RSP];\n");
     emit("    (void)fa; (void)fb; (void)fr; (void)fz; (void)fcf; (void)entry_rsp; (void)dn; (void)fl;\n");
+    /* Dead-flag elimination: backward arithmetic flag liveness over the decoded CFG. */
+    uint8_t *drop_flags = calloc(count ? count : 1, 1);
+    if (dead_flags_enabled && !snippet_mode && !trace_points && count) {
+        uint16_t *flive_in = calloc(count + 1, sizeof(*flive_in));
+        uint16_t *flive_out = calloc(count, sizeof(*flive_out));
+        flive_in[count] = (uint16_t)F_ARITH;
+        for (int changed = 1; changed;) {
+            changed = 0;
+            for (size_t i = count; i-- > 0;) {
+                const int to = falls_to(list, count, i, f);
+                uint16_t lo = to == 0 ? flive_in[i + 1] : to == 2 ? (uint16_t)F_ARITH : 0;
+                for (size_t e = evs[i]; e < evs[i + 1]; ++e) {
+                    const SyncEvent *v = &events[e];
+                    if (v->kind == EV_GOTO) lo |= flive_in[v->target];
+                    else if (v->kind == EV_DISPATCH) lo |= (uint16_t)F_ARITH;
+                }
+                if (has_patch[i]) lo = (uint16_t)F_ARITH;
+                flive_out[i] = lo;
+                const uint16_t kills = flag_kills_of(&list[i].in, is_interp[i], has_patch[i]);
+                const uint16_t reads = flag_reads_of(f, list[i].off, &list[i].in, is_interp[i], has_patch[i]);
+                const uint16_t li = (uint16_t)((lo & ~kills) | reads);
+                if (li != flive_in[i]) { flive_in[i] = li; changed = 1; }
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (!memmem(text + starts[i], (size_t)(starts[i + 1] - starts[i]), "@F", 2)) continue;
+            ++flag_writes_total;
+            const uint16_t w = flag_written_of(&list[i].in);
+            if (!is_interp[i] && !has_patch[i] && w && (flive_out[i] & w) == 0) {
+                drop_flags[i] = 1;
+                ++flag_writes_killed;
+            }
+        }
+        free(flive_in);
+        free(flive_out);
+    }
     /* The text with the copies: the masks of the markers in order. */
     size_t markers = 0;
     for (size_t e = 0; e < evs[count]; ++e)
@@ -2836,7 +2984,10 @@ static void generate(Function fn, uint64_t *stats) {
     marker_masks = mask;
     marker_next = 0;
     for (size_t i = 0; i < count; ++i)
-        sync_scan(text + starts[i], (size_t)(starts[i + 1] - starts[i]), -1, out);
+        sync_scan(text + starts[i], (size_t)(starts[i + 1] - starts[i]), -1, out, drop_flags[i]);
+    free(drop_flags);
+    free(has_patch);
+    free(is_interp);
     if (snippet_mode) {
         emit("   ");
         sync_copy(out, end_out, 0);
@@ -2931,6 +3082,10 @@ int main(int argc, char **argv) {
     {
         const char *di_env = getenv("BB_RECOMP_DIRECT_IMPORTS");
         direct_imports = !(di_env && di_env[0] == '0');
+    }
+    {
+        const char *df_env = getenv("BB_RECOMP_DEAD_FLAGS");
+        dead_flags_enabled = !(df_env && df_env[0] == '0');
     }
     if (getenv("BB_RECOMP_ANNOTATIONS") && *getenv("BB_RECOMP_ANNOTATIONS")) load_annotations(getenv("BB_RECOMP_ANNOTATIONS"));
     if (getenv("BB_RECOMP_LIVE_SITES") && *getenv("BB_RECOMP_LIVE_SITES")) load_live_sites(getenv("BB_RECOMP_LIVE_SITES"));
@@ -3056,8 +3211,10 @@ int main(int argc, char **argv) {
     emit("    0,\n};\n\n__attribute__((visibility(\"default\"))) const RcFunction *bb_recomp_init(const RcApi *api, size_t *count) {\n");
     emit("    rc = api;\n    *count = sizeof(table) / sizeof(table[0]);\n    return table;\n}\n");
     fclose(out);
-    printf("%zu functions (%llu ordered, %llu relaxed; direct imports %s), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " indirect jumps left\n",
+    printf("%zu functions (%llu ordered, %llu relaxed; direct imports %s; dead-flag elim %s: %" PRIu64 "/%" PRIu64 " = %.1f%%), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " indirect jumps left\n",
            function_count, (unsigned long long)ordered_funcs, (unsigned long long)relaxed_funcs, direct_imports ? "on" : "off",
+           dead_flags_enabled ? "on" : "off", flag_writes_killed, flag_writes_total,
+           flag_writes_total ? 100.0 * (double)flag_writes_killed / (double)flag_writes_total : 0.0,
            stats[2], stats[0], stats[2] ? 100.0 * (double)stats[0] / (double)stats[2] : 0.0, files, tables_decoded, jumps_left);
     return 0;
 }

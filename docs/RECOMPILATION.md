@@ -48,8 +48,13 @@ is translated any more. This repository owns two:
 | [The game's code](layers/game-code.md) | 96% `███████████████████░` | Recompiled and built on the player's device; opt-in, the translator is the default | The runtime's share of the game's main thread (about 11% of its busy time in Iosefka's Clinic: `rc_call` 5%, host calls 3.5%, code left to the translator 2.5%) |
 | [x86 memory ordering](layers/memory-ordering.md) | 0% `░░░░░░░░░░░░░░░░░░░░` | Kept on every access | Only around the engine's synchronization, with the maintainer's conditions: the generator's analysis, a safety case and a long play session |
 
-Measured with little or no gain ("Where the CPU time goes"): clang already drops the flags nothing
-reads, and plain accesses to private frames gain nothing. The order of the work: the app's
+Measured with little or no gain ("Where the CPU time goes"): plain accesses to private frames
+gain nothing. Dead arithmetic flag writes are eliminated by default in `bbrecomp` via backward
+flag-liveness analysis (`BB_RECOMP_DEAD_FLAGS=0` disables it): across all 181,570 functions it
+removes 583,515 of 1,806,525 flag writes (32.3%), and on a 1,050-function slice (`0x2680000..0x26a0000`,
+combined with `__atomic_load_n` + `__builtin_expect` in `rc.h`/`cpu_internal.h`) it removes 1,454
+of 5,662 flag writes (25.7%), cuts compile time by 43%, shrinks `__TEXT` by 0.42%, and cuts `dmb`
+by 3.17%. The order of the work: the app's
 [priorities](https://github.com/bloodborne-native/bloodborne-mac/blob/main/docs/ROADMAP.md#priorities).
 
 ## Progress
@@ -88,8 +93,10 @@ again only the files whose C changed:
   the function's instructions name. They go back to the CPU state around calls, interpreted
   instructions and returns, only those that need to: a register is stored there if it may have
   been written since it was last loaded, and loaded after a call only if something reads it
-  before overwriting it (two analyses over the function's gotos, done on the generated text). The
-  flags are computed lazily (clang drops what nothing reads).
+  before overwriting it (two analyses over the function's gotos, done on the generated text). Dead
+  arithmetic flag writes are eliminated by a backward flag-liveness pass using exact emitter kill
+  masks (preserving `CF` across `INC`/`DEC`, variable `CL` shifts/rotates, and all flags across
+  calls/returns/exits/live patches; `BB_RECOMP_DEAD_FLAGS=0` disables it).
 - Memory accesses keep x86's ordering between threads (acquire/release), as the translator's do,
   the stack's too: the game's jobs write into their creator's stack.
 - In C: moves, integer arithmetic and logic (with carry), shifts and rotates, multiplies and

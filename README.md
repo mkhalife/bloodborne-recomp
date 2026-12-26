@@ -96,9 +96,10 @@ A layer counts as native only when nothing in it is translated any more. Two of 
   because the game publishes data between threads with plain stores. It is correct, and it is paid
   on every access.
 - **Left:** keeping ordering only around the engine's synchronization, with the maintainer's
-  conditions (the generator's analysis, a safety case and a long play session). The other CPU ideas
-  were measured and gained little or nothing: flags, private frames, vector barriers and the
-  host-call path.
+  conditions (the generator's analysis, a safety case and a long play session). Private frames,
+  vector barriers and the host-call path were measured and gained little or nothing; backward
+  dead-flag elimination (`BB_RECOMP_DEAD_FLAGS=0/1`, default `1`) removes 583,515 of 1,806,525
+  arithmetic flag writes (32.3%) across the full executable.
 
 The rest of the way to native is outside this repository: the game's code still expects a PS4, so it
 writes PS4 GPU commands and makes PS4 system calls. Those layers are in
