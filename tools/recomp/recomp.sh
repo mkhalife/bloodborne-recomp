@@ -2,7 +2,8 @@
 # tools/recomp/recomp.sh OFFSET... | --file LIST: recompiles game functions (image offsets) from out/eboot.elf
 # into out/recomp/librecomp.$lib (docs/RECOMPILATION.md): tools/recomp/bbrecomp.c writes the C
 # (out/recomp/gen/recomp*.c), clang compiles the files in parallel. The game loads it with
-# BB_RECOMP_LIB; replay.sh --recomp checks it. Needs out/recomp/functions.tsv (tools/recomp/scan.c).
+# BB_RECOMP_LIB; replay.sh --recomp checks it. Needs out/recomp/functions.tsv (tools/recomp/scan.c),
+# plus calls.tsv and imports.tsv when a game directory with sce_module/{libc,libSceFios2}.prx is found.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
 source tools/recomp/host.sh
@@ -24,7 +25,38 @@ if [[ -z $live_sites && -f ../tools/live_sites.py && -f ../gpu/shim/bbport_live_
     python3 ../tools/live_sites.py ../gpu/shim/bbport_live_sites.def -o out/recomp/live_sites.tsv
     live_sites=out/recomp/live_sites.tsv
 fi
-BB_JIT=0 BB_RECOMP_ANNOTATIONS=${BB_RECOMP_ANNOTATIONS-annotations/functions.tsv} BB_RECOMP_LIVE_SITES=$live_sites out/recomp/bbrecomp out/eboot.elf out/recomp/functions.tsv "$G/new/recomp.c" "${offsets[@]}"
+# Include the game's modules (libc.prx, libSceFios2.prx) when a game directory is available
+# (BB_GAME, or a standard relative checkout path), matching build_library.py. Stage the TSV tables
+# under out/recomp/modules_scan so repeated runs stay idempotent.
+image=out/eboot.elf
+funcs=out/recomp/functions.tsv
+game=${BB_GAME-}
+if [[ -z $game ]]; then
+    for cand in ../../game ../../../game; do
+        if [[ -f $cand/sce_module/libc.prx && -f $cand/sce_module/libSceFios2.prx ]]; then
+            game=$cand; break
+        fi
+    done
+fi
+if [[ -n $game && -f $game/sce_module/libc.prx && -f $game/sce_module/libSceFios2.prx ]]; then
+  if [[ ! -f out/recomp/calls.tsv || ! -f out/recomp/imports.tsv ]]; then
+    [[ -n ${BB_GAME-} ]] && echo "recomp.sh: warning: missing out/recomp/calls.tsv or imports.tsv; skipping PRX modules" >&2
+  else
+    [[ -x out/recomp/scan ]] || clang "${arch[@]}" -O2 -std=gnu11 -Wall -I$D/include tools/recomp/scan.c \
+        $D/lib/libZydis.a $D/lib/libZycore.a -o out/recomp/scan
+    mscan=out/recomp/modules_scan
+    rm -rf out/recomp/modules_scan; mkdir -p "$mscan"
+    cp out/recomp/functions.tsv out/recomp/calls.tsv out/recomp/imports.tsv "$mscan/"
+    BB_SCAN=out/recomp/scan python3 tools/recomp/modules.py "$game" out/eboot.elf "$mscan" out/recomp/image.elf > "$mscan/offsets.txt"
+    image=out/recomp/image.elf
+    funcs=$mscan/functions.tsv
+    if [[ ${1:-} == --file ]]; then
+        { cat "$2"; echo; cat "$mscan/offsets.txt"; } > "$mscan/all.txt"
+        offsets=("@$mscan/all.txt")
+    fi
+  fi
+fi
+BB_JIT=0 BB_RECOMP_ANNOTATIONS=${BB_RECOMP_ANNOTATIONS-annotations/functions.tsv} BB_RECOMP_LIVE_SITES=$live_sites out/recomp/bbrecomp "$image" "$funcs" "$G/new/recomp.c" "${offsets[@]}"
 for f in "$G"/recomp*.c; do [[ -e $f ]] && [[ ! -e $G/new/$(basename "$f") ]] && rm -f "$f" "$f.o"; done
 changed=()
 for f in "$G"/new/recomp*.c; do

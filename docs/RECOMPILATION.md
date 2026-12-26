@@ -150,7 +150,9 @@ read the time stamp counter or memory other threads change).
 ## The game's modules
 
 `tools/recomp/modules.py` adds `sce_module/libc.prx` and `libSceFios2.prx` to the recompiler's view of
-the image, at the offsets the game links them to, so `build_library.py` generates them with the
+the image, at the offsets the game links them to, so `build_library.py` (and `recomp.sh --file`
+when `BB_GAME` or a relative game directory has both `.prx` files and `out/recomp/{calls,imports}.tsv`
+exist) generates them with the
 executable: 4,759 functions. 4,607 are generated; 5 that jump between stack frames, by name, and their
 147 direct callers stay with the translator. Only 381 of the modules' 2,471 symbols have known names,
 so another such function could be missed: `BB_RECOMP_OFF` turns functions off one by one. In the game
