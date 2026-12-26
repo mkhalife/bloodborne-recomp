@@ -2024,10 +2024,16 @@ static const Insn *path_before(const Insn *list, size_t n, uint64_t off, int *ta
     return found;
 }
 
+static int callee_saved(int r) {
+    return r == RBX || r == RBP || r == R12 || r == R13 || r == R14 || r == R15;
+}
+
+static int leaves_alone(const BbInsn *x, int c);
+
 /* A jump table's size from the code before its load when the bound check is not next to it: back
  * along the path (through the branch into the table's block), the index followed as `reg & mask`
  * through copies and masks, to `cmp X, N` with ja falling through (or jbe taken) where X is the
- * index or `mov X, reg; and X, mask` of it. 0: not found. */
+ * index, a copy of it, or `mov X, reg; and X, mask` of it. 0: not found. */
 static uint64_t table_bound(const Insn *list, size_t n, int index, uint64_t load_at) {
     int reg = index, taken = 0;
     uint64_t mask = ~UINT64_C(0);
@@ -2045,6 +2051,38 @@ static uint64_t table_bound(const Insn *list, size_t n, int index, uint64_t load
             const uint64_t entries = (uint64_t)c->in.op[1].disp + 1;
             const int r = c->in.op[0].reg;
             if (r == reg && mask == ~UINT64_C(0)) return entries;
+            if (mask == ~UINT64_C(0) && r != reg) {
+                /* Follow `MOV reg, r` / `MOV r, reg` backwards from the cmp across NOP, PUSH, BT,
+                 * fallthrough Jcc, instructions guaranteed by leaves_alone() not to write either
+                 * tracked register, and calls when both tracked registers are callee-saved. */
+                int a = reg, b = r, ctaken = 0;
+                uint64_t cat = c->off;
+                for (int cs = 0; cs < 64; ++cs) {
+                    const Insn *q = path_before(list, n, cat, &ctaken);
+                    if (!q || ctaken) break;
+                    const BbInsn *qx = &q->in;
+                    const int qm = qx->mnemonic;
+                    if (qm == M(CALL)) {
+                        if (!(callee_saved(a) && callee_saved(b))) break;
+                        cat = q->off;
+                        continue;
+                    }
+                    if (qm == M(MOV) && gpr(&qx->op[0]) && qx->op[0].size >= 4 &&
+                        gpr(&qx->op[1]) && qx->op[1].size >= 4) {
+                        const int dst = qx->op[0].reg, src = qx->op[1].reg;
+                        if (dst == a) a = src;
+                        else if (dst == b) b = src;
+                        if (a == b) return entries;
+                        cat = q->off;
+                        continue;
+                    }
+                    const int qcc = cc_of(qm);
+                    if (qm != M(NOP) && qm != M(PUSH) && qm != M(BT) && !(qcc >= 0 && qcc < 16) &&
+                        !(leaves_alone(qx, a) && leaves_alone(qx, b)))
+                        break;
+                    cat = q->off;
+                }
+            }
             /* mov X, reg; and X, mask; cmp X, N: X is the index too */
             const Insn *a = path_before(list, n, c->off, &taken);
             const Insn *v = a && !taken ? path_before(list, n, a->off, &taken) : NULL;
@@ -2173,7 +2211,7 @@ static int jump_table(Function fn, const Insn *list, size_t n, uint64_t *work, s
         for (size_t j = k; !ok && j-- > 0 && j + 128 > k;) {
             const BbInsn *x = &list[j].in;
             const int xm = x->mnemonic;
-            if (xm == M(CALL) || xm == M(RET)) break;
+            if (xm == M(RET) || (xm == M(CALL) && !(callee_saved(index) && callee_saved(from)))) break;
             if (xm == M(MOV) && gpr(&x->op[0]) && x->op[0].size >= 4 && x->op[0].reg == index &&
                 gpr(&x->op[1]) && x->op[1].size >= 4 && x->op[1].reg == from) {
                 ok = 1;
