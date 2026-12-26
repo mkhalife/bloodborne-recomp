@@ -54,11 +54,11 @@ reads, and plain accesses to private frames gain nothing. The order of the work:
 
 ## Progress
 
-*Updated 2026-11-02.* The game's executable has 179,698 functions, about 10.7 million instructions.
+*Updated 2026-12-26.* The game's executable has 179,698 functions, about 10.7 million instructions.
 
 | | Progress | |
 |---|---|---|
-| Functions recompiled, running in the game | `████████████████████` 99.9% | 181,521 of 181,570, with the modules |
+| Functions recompiled, running in the game | `████████████████████` 99.9% | 181,542 of 181,570, with the modules (frame hooks off) |
 | Instructions recompiled | `███████████████████░` 96.2% | 10,284,725 of 10,691,122 |
 | Instructions in plain C (of those recompiled) | `████████████████████` 99% | |
 | CPU time recompiled, against the translator | `█████████████████░░░` 86% | 344% of one core against 402% (1st Floor Sickroom), 360% against 397% (Iosefka's Clinic, 2026-10-27) |
@@ -69,8 +69,8 @@ reads, and plain accesses to private frames gain nothing. The order of the work:
 | Functions identified, of the target (2026-11-02) | `███████████░░░░░░░░░` 56% | about 32,900 of about 58,000: 3,264 with the game's own name, 29,621 with a known role, much of that compiler and template code |
 
 Every function is generated; the ones left to the translator are the 660 import stubs, the 130
-functions that call `setjmp`, and 53 that the game's patches (51) or the runtime's live switches
-(2) change. Instructions recompiled count what control flow reaches; the rest is padding and code
+functions that call `setjmp`, and 28 (with frame hooks off) that the game's patches (24) or live
+switches/exclusions (4) keep out. Instructions recompiled count what control flow reaches; the rest is padding and code
 nothing reaches. Every recompiled function can run in the game; the call-by-call checks cover the
 busiest, and the fuzzing covers every instruction form the generator handles.
 
@@ -117,7 +117,8 @@ again only the files whose C changed:
 
 The game loads the library (`BB_RECOMP_LIB`) after its patches: a function whose code changed since
 it was generated (a game patch, a hook inside it: `bbcpu_recomp_hash`) stays with the translator.
-Live redirect and effect-switch sites registered with `bbcpu_recomp_allow_patch` hash their
+Live redirect, effect-switch, and inline patch sites (such as the `0x1514c24` run-speed wall check
+in `bbport_frame_rate.cpp`) registered with `bbcpu_recomp_allow_patch` hash their
 original bytes, so their functions stay recompiled when the library's `bb_recomp_live_sites`
 manifest (written by `bbrecomp` from the candidate list `BB_RECOMP_LIVE_SITES` names) lists the
 site and the rest of the function still matches; functions holding excluded sites
@@ -150,14 +151,16 @@ read the time stamp counter or memory other threads change).
 ## The game's modules
 
 `tools/recomp/modules.py` adds `sce_module/libc.prx` and `libSceFios2.prx` to the recompiler's view of
-the image, at the offsets the game links them to, so `build_library.py` (and `recomp.sh --file`
-when `BB_GAME` or a relative game directory has both `.prx` files and `out/recomp/{calls,imports}.tsv`
-exist) generates them with the
-executable: 4,759 functions. 4,607 are generated; 5 that jump between stack frames, by name, and their
-147 direct callers stay with the translator. Only 381 of the modules' 2,471 symbols have known names,
-so another such function could be missed: `BB_RECOMP_OFF` turns functions off one by one. In the game
-181,521 of 181,570 functions run recompiled, with the runtime's check of their bytes passing for all
-the modules' generated functions but the 154 import stubs.
+the image, at the offsets the game links them to. `build_library.py` builds the tables and appends
+the modules' offsets automatically. Whenever `BB_GAME` or a relative game directory has both `.prx`
+files and `out/recomp/{calls,imports}.tsv` exist, `recomp.sh` also switches to the combined module
+image (even on plain `OFFSET...` runs), and `recomp.sh --file` appends the modules' offsets to the
+list: 2,968 functions, of which 2,816 are passed to the generator. The other 152 (5 that jump
+between stack frames, by name, and their 147 direct callers) stay with the translator. Only 381 of
+the modules' 2,471 symbols have known names, so another such function could be missed: `BB_RECOMP_OFF`
+turns functions off one by one. In the game (with frame hooks off), 181,542 of 181,570 functions run
+recompiled; the 154 module import stubs are skipped before generation, and the runtime's byte check
+passes for the generated module functions.
 
 ## Other architectures
 
