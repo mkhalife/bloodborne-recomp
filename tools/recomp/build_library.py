@@ -8,12 +8,16 @@ in one run that a launcher can follow and resume (docs/RECOMPILATION.md, "Buildi
                                  another recompiler version but this interface still loads
 
 GAME_DIR holds eboot.bin (1.09). LLVM_DIR is an LLVM release (bin/clang, bin/ld64.lld,
-lib/clang/<major>/include): no Xcode and no macOS SDK are used. WORK_DIR receives
-librecomp.dylib and library.json (what it was built from). The objects stay in WORK_DIR/build/obj,
-each with the fingerprint of the C it came from (comments left out, so the annotations' names do
-not count): the next build, after an interrupted run or with another recompiler, compiles only the
-files whose C changed. The generated C is deleted once the library is linked (--keep keeps it). It
-is the game's code, as are the objects: neither leaves the player's machine.
+lib/clang/<major>/include): normal and PGO `use` builds use no Xcode and no macOS SDK; opt-in
+BB_RECOMP_PGO=generate also needs libclang_rt.profile_osx.a (falling back to Xcode's runtime when
+the stripped toolchain omits it — profile format must match). WORK_DIR receives librecomp.dylib and
+library.json (what it was built from). Objects stay in WORK_DIR/build/obj (or obj-pgo-gen /
+obj-pgo-use for BB_RECOMP_PGO=generate|use), each with the fingerprint of the C it came from
+(comments left out, so the annotations' names do not count): the next build, after an interrupted
+run or with another recompiler, compiles only the files whose C changed. Optional env vars:
+BB_RECOMP_PGO, BB_RECOMP_PGO_DATA, BB_RECOMP_PGO_DIR, BB_RECOMP_ORDER_FILE. The generated C is
+deleted once the library is linked (--keep keeps it). It is the game's code, as are the objects:
+neither leaves the player's machine.
 
 Progress: one JSON object a line on stdout ({"event": "step", "step": ...}, {"event": "compile",
 "done": n, "total": m}, {"event": "done", ...}, or {"event": "error", "message": ...} and exit 1).
@@ -46,6 +50,73 @@ ALLOWED_UNDEFINED = ['_memcpy', '_memset', '_memmove', '___divti3', '___udivti3'
 TARGET = f"--target={os.environ.get('BB_ARCH', platform.machine())}-apple-macos15"
 CFLAGS = [TARGET, '-O2', '-std=gnu11', '-ffp-contract=off', '-fno-strict-aliasing',
           '-fvisibility=hidden', '-fno-stack-protector', '-nostdinc', '-w']
+PGO_FLUSH_SRC = (
+    'extern int __llvm_profile_write_file(void);\n'
+    '__attribute__((visibility("default"))) int bb_recomp_pgo_write_file(void) {\n'
+    '    return __llvm_profile_write_file();\n'
+    '}\n'
+)
+
+
+def pgo_config():
+    """Read opt-in Clang PGO and Mach-O order-file settings from environment variables."""
+    mode = os.environ.get('BB_RECOMP_PGO', '').strip().lower()
+    data_env = os.environ.get('BB_RECOMP_PGO_DATA', '').strip()
+    dir_env = os.environ.get('BB_RECOMP_PGO_DIR', '').strip()
+    order_env = os.environ.get('BB_RECOMP_ORDER_FILE', '').strip()
+
+    if mode == '':
+        mode = 'use' if data_env else ''
+    elif mode in ('0', 'off', 'none'):
+        mode = ''
+    elif mode not in ('generate', 'use'):
+        fail(f'Invalid BB_RECOMP_PGO={mode!r} (expected generate, use, or unset).')
+
+    pgo_dir = ''
+    if mode == 'generate' and dir_env:
+        pgo_dir = str(pathlib.Path(dir_env).expanduser().resolve())
+
+    data_path, data_sha = None, ''
+    if mode == 'use':
+        if not data_env:
+            fail('BB_RECOMP_PGO=use requires BB_RECOMP_PGO_DATA=<path/to/profile.profdata>.')
+        data_path = pathlib.Path(data_env).expanduser().resolve()
+        if not data_path.is_file():
+            fail(f'BB_RECOMP_PGO_DATA not found: {data_path}')
+        data_sha = sha256(data_path)
+
+    order_path, order_sha = None, ''
+    if order_env:
+        order_path = pathlib.Path(order_env).expanduser().resolve()
+        if not order_path.is_file():
+            fail(f'BB_RECOMP_ORDER_FILE not found: {order_path}')
+        order_sha = sha256(order_path)
+
+    return {
+        'mode': mode,
+        'pgo_dir': pgo_dir,
+        'data_path': data_path,
+        'data_sha256': data_sha,
+        'order_path': order_path,
+        'order_sha256': order_sha,
+    }
+
+
+def find_profile_runtime(clang, resource):
+    """Locate libclang_rt.profile_osx.a for BB_RECOMP_PGO=generate linking."""
+    candidates = [resource.parent / 'lib' / 'darwin' / 'libclang_rt.profile_osx.a']
+    for cmd in ([str(clang), '--print-file-name=libclang_rt.profile_osx.a'],
+                ['xcrun', 'clang', '--print-file-name=libclang_rt.profile_osx.a']):
+        try:
+            out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).strip()
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        if out and out != 'libclang_rt.profile_osx.a':
+            candidates.append(pathlib.Path(out))
+    for path in candidates:
+        if path.is_file():
+            return path
+    fail('BB_RECOMP_PGO=generate requires libclang_rt.profile_osx.a (not found in --toolchain or Xcode).')
 
 
 def emit(event, **fields):
@@ -168,21 +239,37 @@ def fingerprint(source, salt):
     return digest.hexdigest()
 
 
-def compile_all(kit, clang, resource, build, jobs, compiler):
+def compile_all(kit, clang, resource, build, jobs, compiler, pgo):
     sources = sorted(build.glob('gen/recomp*.c'))
-    obj = build / 'obj'
+    obj_name = {'': 'obj', 'generate': 'obj-pgo-gen', 'use': 'obj-pgo-use'}[pgo['mode']]
+    obj = build / obj_name
+    obj.mkdir(parents=True, exist_ok=True)
     for leftover in obj.glob('*.tmp'):  # from an interrupted compile
         leftover.unlink()
     for leftover in obj.glob('*.o-*'):
         leftover.unlink()
     target = {source: obj / (source.name + '.o') for source in sources}
     wanted = {path.name for path in target.values()}
+    if pgo['mode'] == 'generate':
+        wanted.add('pgo_flush.o')
     for stale in obj.glob('*.o'):  # files the generator no longer writes
         if stale.name not in wanted:
             stale.unlink()
             stale.with_suffix('.fp').unlink(missing_ok=True)
-    flags = CFLAGS + ['-isystem', resource, '-isystem', kit.sdkless] + [f'-I{p}' for p in kit.include]
-    salt = compiler + '\n' + ' '.join(map(str, CFLAGS))
+    extra_cflags = []
+    salt_parts = [compiler, ' '.join(map(str, CFLAGS))]
+    if pgo['mode'] == 'generate':
+        extra_cflags.append(f"-fprofile-generate={pgo['pgo_dir']}" if pgo['pgo_dir'] else '-fprofile-generate')
+        salt_parts.append('pgo=generate:' + pgo['pgo_dir'])
+    elif pgo['mode'] == 'use':
+        extra_cflags.extend([
+            f"-fprofile-use={pgo['data_path']}",
+            '-Wno-profile-instr-out-of-date',
+            '-Wno-profile-instr-unprofiled',
+        ])
+        salt_parts.append('pgo=use:' + pgo['data_sha256'])
+    flags = CFLAGS + extra_cflags + ['-isystem', resource, '-isystem', kit.sdkless] + [f'-I{p}' for p in kit.include]
+    salt = '\n'.join(salt_parts)
     prints = {source: fingerprint(source, salt) for source in sources}
 
     def current(source):
@@ -212,15 +299,33 @@ def compile_all(kit, clang, resource, build, jobs, compiler):
                 fail(f'Compiling {source.name} failed: ' + ' | '.join(error))
             done += 1
             emit('compile', done=done, total=len(sources))
-    return [target[s] for s in sources]
+    objects = [target[s] for s in sources]
+    if pgo['mode'] == 'generate':
+        flush_c = obj / 'pgo_flush.c'
+        flush_o = obj / 'pgo_flush.o'
+        flush_c.write_text(PGO_FLUSH_SRC)
+        run([clang, *CFLAGS, '-c', flush_c, '-o', flush_o], 'Compiling PGO flush helper')
+        objects.append(flush_o)
+    return objects
 
 
-def link(clang, objects, out):
+def link(clang, resource, objects, out, pgo):
     emit('step', step='link')
     partial = out.with_suffix('.dylib-partial')
-    allowed = [arg for symbol in ALLOWED_UNDEFINED for arg in ('-Wl,-U,' + symbol,)]
-    run([clang, TARGET, '-dynamiclib', '-fuse-ld=lld', '-nostdlib', '-Wl,-undefined,error',
-         *allowed, '-install_name', '@rpath/librecomp.dylib', *objects, '-o', partial], 'Linking')
+    link_args = [clang, TARGET, '-dynamiclib', '-fuse-ld=lld', '-nostdlib']
+    if pgo['mode'] == 'generate':
+        profile_rt = find_profile_runtime(clang, resource)
+        link_args.extend(['-Wl,-undefined,dynamic_lookup'])
+    else:
+        allowed = [arg for symbol in ALLOWED_UNDEFINED for arg in ('-Wl,-U,' + symbol,)]
+        link_args.extend(['-Wl,-undefined,error', *allowed])
+    if pgo['order_path']:
+        link_args.extend(['-Xlinker', '-order_file', '-Xlinker', pgo['order_path']])
+    link_args.extend(['-install_name', '@rpath/librecomp.dylib', *objects])
+    if pgo['mode'] == 'generate':
+        link_args.append(profile_rt)
+    link_args.extend(['-o', partial])
+    run(link_args, 'Linking')
     partial.rename(out)
 
 
@@ -264,14 +369,25 @@ def main():
            'live_sites_script_sha256': live_sites_script_sha,
            'dead_flags': os.environ.get('BB_RECOMP_DEAD_FLAGS', '1'),
            'tso': os.environ.get('BB_RECOMP_TSO') or 'strict'}
+    pgo = pgo_config()
+    if pgo['mode'] == 'generate':
+        find_profile_runtime(clang, resource)
     prepare(kit, args.game, build, key)
     version = run([clang, '--version'], 'Reading the compiler version').stdout.splitlines()[0]
-    objects = compile_all(kit, clang, resource, build, args.jobs, version)
+    objects = compile_all(kit, clang, resource, build, args.jobs, version, pgo)
     library = args.work / 'librecomp.dylib'
-    link(clang, objects, library)
+    link(clang, resource, objects, library, pgo)
     manifest = {**key, 'api': kit.api, 'functions': len((build / 'scan' / 'all.txt').read_text().split()),
                 'compiler': version, 'built': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
                 'seconds': round(time.monotonic() - started), 'size': library.stat().st_size}
+    if pgo['mode']:
+        manifest['pgo'] = pgo['mode']
+        if pgo['data_sha256']:
+            manifest['pgo_data_sha256'] = pgo['data_sha256']
+        if pgo['pgo_dir']:
+            manifest['pgo_dir'] = pgo['pgo_dir']
+    if pgo['order_sha256']:
+        manifest['order_file_sha256'] = pgo['order_sha256']
     (args.work / 'library.json').write_text(json.dumps(manifest, indent=1) + '\n')
     if not args.keep:  # the objects and their fingerprints stay for the next build
         for sub in ('gen', 'scan'):

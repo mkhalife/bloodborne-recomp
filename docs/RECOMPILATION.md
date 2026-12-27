@@ -196,8 +196,9 @@ All write to `out/recomp/`.
 | `tools/recomp/inspect.sh` | Ghidra's view of chosen functions (`c/<offset>.c`, `.s`), for analysis and annotations |
 | `BB_RECORD` (bbcpu's `src/cpu/record.c`) | Calls of chosen functions recorded in the game (`records/<offset>.rec`) |
 | `tools/recomp/replay.sh` | Recorded calls replayed and checked (`--recomp LIB`: the generated code) |
-| `tools/recomp/recomp.sh` | Generated C for chosen functions, compiled (`librecomp.dylib`; `BB_RECOMP_LIB`) |
-| `tools/recomp/build_library.py` | The whole library from a player's game in one resumable run, with only an LLVM toolchain (below); what the launcher runs |
+| `tools/recomp/recomp.sh` | Generated C for chosen functions, compiled (`librecomp.dylib`, or `BB_RECOMP_OUT`; `BB_RECOMP_LIB`). Opt-in PGO/ordering: `BB_RECOMP_PGO=generate\|use`, `BB_RECOMP_PGO_DATA`, `BB_RECOMP_PGO_DIR`, `BB_RECOMP_ORDER_FILE` (isolated object dirs `out/recomp/obj-pgo-gen` / `obj-pgo-use` with stamp validation) |
+| `tools/recomp/pgo.py` | Merges Clang `.profraw` files into `.profdata` (`pgo.py merge`) and generates Darwin Mach-O `-order_file` symbol lists sorted by hot execution count (`pgo.py order`) |
+| `tools/recomp/build_library.py` | The whole library from a player's game in one resumable run, with only an LLVM toolchain (below); what the launcher runs. Supports the same `BB_RECOMP_PGO*` and `BB_RECOMP_ORDER_FILE` switches (`generate` links `libclang_rt.profile_osx.a`) |
 | `tools/recomp/toolchain.sh` | That toolchain: LLVM's official release trimmed to clang, `ld64.lld` and clang's headers |
 | `tools/recomp/fuzz.sh` | The generator's C for every instruction form, fuzzed against the interpreter |
 
