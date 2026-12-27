@@ -75,7 +75,7 @@ A layer counts as native only when nothing in it is translated any more. Two of 
 | Layer | Native | |
 |---|---|---|
 | [The game's code](docs/layers/game-code.md) | `███████████████████░` 96% | 10,284,725 of 10,691,122 instructions recompiled; opt-in, the translator is the default |
-| [x86 memory ordering](docs/layers/memory-ordering.md) | `████░░░░░░░░░░░░░░░░` 20% | 1,010,733 of 4,954,560 accesses newly plain with `BB_RECOMP_TSO=stack` (opt-in, `strict` default); only arm64 needs this layer |
+| [x86 memory ordering](docs/layers/memory-ordering.md) | `█████░░░░░░░░░░░░░░░` 28% | 1,409,233 of 4,954,560 accesses newly plain with `BB_RECOMP_TSO=stack` (opt-in, `strict` default); only arm64 needs this layer |
 
 ### The game's code
 
@@ -95,9 +95,10 @@ A layer counts as native only when nothing in it is translated any more. Two of 
 - **Done:** guest loads acquire and stores release by default (`BB_RECOMP_TSO=strict`) in the
   translator and generated code, because the game publishes data between threads with plain stores;
   `.rodata` loads are already plain in `strict` (67,007 of 4,954,560, 1.35%). Opt-in
-  `BB_RECOMP_TSO=stack` newly relaxes provably-private stack-frame accesses and direct return
-  addresses (1,010,733 of 4,954,560 accesses, 20.40%; -23.0% ordered ops in a 10-file iOS ARM64
-  sample; `BB_RECOMP_TSO=sync` enables `stack` and adds whole-function relaxation). Backward
+  `BB_RECOMP_TSO=stack` newly relaxes provably-private stack-frame accesses, callee-saved spills,
+  direct return addresses, and generic ELF `R_X86_64_GLOB_DAT` GOT slots (1,409,233 of 4,954,560
+  accesses, 28.44%; -32.3% static ordered ops vs `strict` in a 10-file iOS ARM64 sample;
+  `BB_RECOMP_TSO=sync` enables `stack` and adds whole-function relaxation). Backward
   dead-flag elimination (`BB_RECOMP_DEAD_FLAGS=0/1`, default `1`) removes 583,515 of 1,806,525
   arithmetic flag writes (32.3%) across the full executable.
 - **Left:** a long iPhone play session before defaulting `BB_RECOMP_TSO=stack` on, and keeping

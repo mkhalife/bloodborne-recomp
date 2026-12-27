@@ -36,26 +36,55 @@ typedef struct { uint32_t p_type, p_flags; uint64_t p_offset, p_vaddr, p_paddr, 
 static uint64_t base; /* where the image is mapped here */
 static uint64_t image_end;
 typedef struct { uint64_t start, end; int writable, exec; } Seg;
+typedef struct { uint64_t d_tag, d_val; } Elf64_Dyn;
+typedef struct { uint64_t r_offset, r_info; int64_t r_addend; } Elf64_Rela;
 static Seg segments[64];
 static int segment_count;
-static int is_ro_offset(uint64_t off) {
+static uint64_t *ro_got;
+static size_t ro_got_count;
+static int by_offset(const void *a, const void *b);
+static int tso_stack;
+/* True iff the entire [off, off + size) span is covered by 8-byte R_X86_64_GLOB_DAT slots. */
+static int is_ro_got(uint64_t off, uint64_t size) {
+    if (!ro_got_count || !size || off + size < off) return 0;
+    uint64_t cur = off;
+    const uint64_t end = off + size;
+    while (cur < end) {
+        size_t lo = 0, hi = ro_got_count;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (ro_got[mid] <= cur) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == 0) return 0;
+        const uint64_t slot = ro_got[lo - 1];
+        if (cur - slot >= 8) return 0;
+        const uint64_t slot_end = slot + 8;
+        if (slot_end <= cur) return 0;
+        cur = slot_end < end ? slot_end : end;
+    }
+    return 1;
+}
+static int is_ro_offset(uint64_t off, uint64_t size) {
     for (int i = 0; i < segment_count; ++i)
-        if (off >= segments[i].start && off < segments[i].end) return !segments[i].writable;
+        if (off >= segments[i].start && off < segments[i].end)
+            return !segments[i].writable || (tso_stack && is_ro_got(off, size));
     return 0;
 }
 
 static int snippet_mode;
 static int tso_sync;
-static int tso_stack;
 static int direct_imports;
 static int dead_flags_enabled = 1;
 static uint64_t flag_writes_total, flag_writes_killed;
 static int func_ordered = 1;
 static TsoStackInfo func_tso_stack;
-static uint64_t ordered_funcs, relaxed_funcs, stack_private_funcs, fp_valid_funcs;
+static int current_cs_priv;
+static uint64_t ordered_funcs, relaxed_funcs, stack_private_funcs, fp_valid_funcs, callee_save_funcs;
+static uint64_t epilogue_ind_tails;
 enum { TSO_STACK_RSP = 1, TSO_STACK_PRIV = 2 };
 typedef struct {
-    uint64_t total, ro, stack, ret, func, live;
+    uint64_t total, ro, stack, cs, ret, func, live;
 } TsoMemStats;
 static TsoMemStats tso_mem;
 static void tso_count(uint64_t *bucket) {
@@ -63,8 +92,19 @@ static void tso_count(uint64_t *bucket) {
     ++tso_mem.total;
     if (bucket) ++(*bucket);
 }
-static int priv_stack_flag(void) {
-    return TSO_STACK_RSP | (func_tso_stack.stack_private ? TSO_STACK_PRIV : 0);
+static const char *cs_ld_fn(void) {
+    if (!func_ordered) { tso_count(&tso_mem.func); return "rc_ld_plain"; }
+    if (func_tso_stack.stack_private) { tso_count(&tso_mem.stack); return "rc_ld_plain"; }
+    if (current_cs_priv) { tso_count(&tso_mem.cs); return "rc_ld_plain"; }
+    tso_count(NULL);
+    return "rc_lds";
+}
+static const char *cs_st_fn(void) {
+    if (!func_ordered) { tso_count(&tso_mem.func); return "rc_st_plain"; }
+    if (func_tso_stack.stack_private) { tso_count(&tso_mem.stack); return "rc_st_plain"; }
+    if (current_cs_priv) { tso_count(&tso_mem.cs); return "rc_st_plain"; }
+    tso_count(NULL);
+    return "rc_sts";
 }
 static const char *ld_fn(int stack, int ro) {
     if (ro) { tso_count(&tso_mem.ro); return "rc_ld_ro"; }
@@ -132,6 +172,59 @@ static void map_image(const char *path) {
         memcpy(image + ph->p_vaddr, data + ph->p_offset, ph->p_filesz);
         if (segment_count < 64) segments[segment_count++] = (Seg){ph->p_vaddr, ph->p_vaddr + ph->p_memsz, !!(ph->p_flags & 2), !!(ph->p_flags & 1)};
         if (ph->p_flags & 1) bbcpu_add_guest_code(base + ph->p_vaddr, ph->p_memsz);
+    }
+    /* Generic ELF-only immutable GOT slots (R_X86_64_GLOB_DAT) from PT_DYNAMIC + PT_SCE_DYNLIBDATA.
+     * Strictly populated by the dynamic linker before guest execution starts. */
+    enum {
+        BB_PT_DYNAMIC = 2u,
+        BB_PT_SCE_DYNLIBDATA = 0x61000000u,
+        BB_DT_NULL = 0u,
+        BB_DT_SCE_RELA = 0x6100002fu,
+        BB_DT_SCE_RELASZ = 0x61000031u,
+        BB_DT_SCE_RELAENT = 0x61000033u,
+        BB_R_X86_64_GLOB_DAT = 6u,
+    };
+    uint64_t dyn_off = 0, dyn_sz = 0, dld_off = 0, dld_sz = 0;
+    for (int i = 0; i < eh->e_phnum; ++i) {
+        const Elf64_Phdr *ph = (const Elf64_Phdr *)(data + eh->e_phoff + (uint64_t)i * eh->e_phentsize);
+        if (ph->p_type == BB_PT_DYNAMIC && ph->p_offset <= (uint64_t)size &&
+            ph->p_filesz <= (uint64_t)size - ph->p_offset) {
+            dyn_off = ph->p_offset; dyn_sz = ph->p_filesz;
+        } else if (ph->p_type == BB_PT_SCE_DYNLIBDATA && ph->p_offset <= (uint64_t)size &&
+                   ph->p_filesz <= (uint64_t)size - ph->p_offset) {
+            dld_off = ph->p_offset; dld_sz = ph->p_filesz;
+        }
+    }
+    free(ro_got);
+    ro_got = NULL;
+    ro_got_count = 0;
+    if (dyn_sz >= sizeof(Elf64_Dyn) && dld_sz >= sizeof(Elf64_Rela)) {
+        uint64_t rela_off = 0, rela_sz = 0, rela_ent = 0;
+        for (uint64_t pos = 0; pos + sizeof(Elf64_Dyn) <= dyn_sz; pos += sizeof(Elf64_Dyn)) {
+            Elf64_Dyn d;
+            memcpy(&d, data + dyn_off + pos, sizeof(d));
+            if (d.d_tag == BB_DT_NULL) break;
+            if (d.d_tag == BB_DT_SCE_RELA) rela_off = d.d_val;
+            else if (d.d_tag == BB_DT_SCE_RELASZ) rela_sz = d.d_val;
+            else if (d.d_tag == BB_DT_SCE_RELAENT) rela_ent = d.d_val;
+        }
+        if (rela_ent == sizeof(Elf64_Rela) && rela_off <= dld_sz && rela_sz <= dld_sz - rela_off) {
+            for (uint64_t pos = 0; pos + sizeof(Elf64_Rela) <= rela_sz; pos += sizeof(Elf64_Rela)) {
+                Elf64_Rela r;
+                memcpy(&r, data + dld_off + rela_off + pos, sizeof(r));
+                if ((r.r_info & 0xffffffffu) == BB_R_X86_64_GLOB_DAT) {
+                    ro_got = realloc(ro_got, (ro_got_count + 1) * sizeof(*ro_got));
+                    ro_got[ro_got_count++] = r.r_offset;
+                }
+            }
+            if (ro_got_count) {
+                qsort(ro_got, ro_got_count, sizeof(*ro_got), by_offset);
+                size_t uniq = 0;
+                for (size_t i = 0; i < ro_got_count; ++i)
+                    if (!uniq || ro_got[i] != ro_got[uniq - 1]) ro_got[uniq++] = ro_got[i];
+                ro_got_count = uniq;
+            }
+        }
     }
     free(data);
 }
@@ -313,7 +406,8 @@ static int is_redirect_site(uint64_t off, int *disp_at) {
 /* A rip-relative operand read from immutable .rodata: plain loads are enough. Not at a live
  * redirect site, whose target the runtime may move to writable memory. */
 static int rip_ro(uint64_t off, const BbInsn *in, const BbOp *op) {
-    return op->base == 0xfe && !is_redirect_site(off, NULL) && is_ro_offset(off + in->length + (uint64_t)op->disp);
+    return op->base == 0xfe && !is_redirect_site(off, NULL) &&
+           is_ro_offset(off + in->length + (uint64_t)op->disp, op->size);
 }
 /* The vector load for a memory operand: in a relaxed function a live redirect site still needs a
  * volatile load (rc_vld_live); ordered functions use the ordered load, which is volatile too. */
@@ -472,7 +566,7 @@ static int is_recompiled(uint64_t t) {
 }
 
 typedef enum {
-    DI_NONE, DI_LDIV, DI_WCSLEN, DI_WMEMCMP, DI_WCSCMP, DI_WCSCHR, DI_WCSRCHR,
+    DI_NONE, DI_LDIV, DI_TSC, DI_WCSLEN, DI_WMEMCMP, DI_WCSCMP, DI_WCSCHR, DI_WCSRCHR,
     DI_I0_U8, DI_I0_U64, DI_I1_I32, DI_I1_U64, DI_I2_I32, DI_I2_U64, DI_I3_I32, DI_I3_U64,
     DI_F1, DI_F2, DI_FSIN, DI_FLOG, DI_MODFF, DI_D1, DI_D2, DI_MODF,
     DI_GNM_POP, DI_GNM_PS, DI_GNM_VS
@@ -481,6 +575,7 @@ typedef enum {
 static DirectImportKind direct_import_kind(const char *name) {
     if (!name) return DI_NONE;
     if (!strcmp(name, "ldiv")) return DI_LDIV;
+    if (!strcmp(name, "sceKernelReadTsc")) return DI_TSC;
     if (!strcmp(name, "wcslen")) return DI_WCSLEN;
     if (!strcmp(name, "wmemcmp")) return DI_WMEMCMP;
     if (!strcmp(name, "wcscmp")) return DI_WCSCMP;
@@ -488,7 +583,6 @@ static DirectImportKind direct_import_kind(const char *name) {
     if (!strcmp(name, "wcsrchr")) return DI_WCSRCHR;
     if (!strcmp(name, "sceGnmIsUserPaEnabled")) return DI_I0_U8;
     if (!strcmp(name, "pthread_self") || !strcmp(name, "scePthreadSelf") ||
-        !strcmp(name, "sceKernelReadTsc") ||
         !strcmp(name, "_Getpctype") || !strcmp(name, "_Getptolower") || !strcmp(name, "_Getptoupper")) return DI_I0_U64;
     if (!strcmp(name, "pthread_mutex_lock") || !strcmp(name, "pthread_mutex_unlock") ||
         !strcmp(name, "pthread_mutex_trylock") ||
@@ -526,6 +620,7 @@ static DirectImportKind direct_import_kind(const char *name) {
 
 static void emit_direct_import_body(DirectImportKind di) {
     switch (di) {
+    case DI_TSC:     emit("r[RAX] = rc_tsc();"); break;
     case DI_WCSLEN:  emit("r[RAX] = rc_wcslen(r[RDI]);"); break;
     case DI_WMEMCMP: emit("r[RAX] = (uint32_t)rc_wmemcmp(r[RDI], r[RSI], r[RDX]);"); break;
     case DI_WCSCMP:  emit("r[RAX] = (uint32_t)rc_wcscmp(r[RDI], r[RSI]);"); break;
@@ -584,7 +679,7 @@ static int falls_through(uint64_t off, const BbInsn *in) {
 static void jump(Range f, uint64_t t, int unconditional) {
     if (t >= f.start && t < f.end) emit("goto L_%" PRIx64 ";", t);
     else if (is_recompiled(t))
-        emit("{ extern RcFn d_%" PRIx64 "; " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; if (__builtin_expect(r[RSP] == entry_rsp, 1)) { if (__builtin_expect(d_%" PRIx64 " != 0, 1)) d_%" PRIx64 "(c); else rc->tail(c); } else rc->bail(c, entry_rsp); return; }", t, t, t, t);
+        emit("{ extern RcFn d_%" PRIx64 "; const RcFn fn = d_%" PRIx64 "; " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; if (__builtin_expect(r[RSP] == entry_rsp, 1)) { if (__builtin_expect(fn != 0, 1)) fn(c); else api->tail(c); } else api->bail(c, entry_rsp); return; }", t, t, t);
     else {
         const char *iname = unconditional ? import_name(t) : NULL;
         const uint64_t got = (direct_imports && iname) ? stub_got_offset(t) : 0;
@@ -595,20 +690,20 @@ static void jump(Range f, uint64_t t, int unconditional) {
                  "r[RAX] = (uint64_t)(qa / qb); r[RDX] = (uint64_t)(qa %% qb); "
                  "const uint64_t ret = %s(r[RSP], 8); r[RSP] += 8; " SPILL " c->rip = ret; return; } "
                  SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; "
-                 "if (__builtin_expect(r[RSP] == entry_rsp, 1)) rc->tail(c); else rc->bail(c, entry_rsp); return; }",
+                 "if (__builtin_expect(r[RSP] == entry_rsp, 1)) api->tail(c); else api->bail(c, entry_rsp); return; }",
                  iname, ld_ret_fn(), t);
         } else if (di != DI_NONE) {
-            emit("/* %s (direct tail) */ { static uint64_t di_host; const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
-                 "const uint64_t ok = __atomic_load_n(&di_host, __ATOMIC_RELAXED); "
-                 "if (__builtin_expect(r[RSP] == entry_rsp && fp && (fp == ok || (rc->is_host && rc->is_host(fp) && (__atomic_store_n(&di_host, fp, __ATOMIC_RELAXED), 1))), 1)) { ",
-                 iname, got);
+            emit("/* %s (direct tail) */ { extern uint64_t di_%" PRIx64 "; const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
+                 "const uint64_t ok = __atomic_load_n(&di_%" PRIx64 ", __ATOMIC_RELAXED); "
+                 "if (__builtin_expect(r[RSP] == entry_rsp && fp && (fp == ok || (api->is_host && api->is_host(fp) && (__atomic_store_n(&di_%" PRIx64 ", fp, __ATOMIC_RELAXED), 1))), 1)) { ",
+                 iname, t, got, t, t);
             emit_direct_import_body(di);
             emit(" const uint64_t ret = %s(r[RSP], 8); r[RSP] += 8; " SPILL " c->rip = ret; return; } "
                  SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; "
-                 "if (__builtin_expect(r[RSP] == entry_rsp, 1)) rc->tail(c); else rc->bail(c, entry_rsp); return; }",
+                 "if (__builtin_expect(r[RSP] == entry_rsp, 1)) api->tail(c); else api->bail(c, entry_rsp); return; }",
                  ld_ret_fn(), t);
         } else {
-            emit("{ " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; if (__builtin_expect(r[RSP] == entry_rsp, 1)) rc->tail(c); else rc->bail(c, entry_rsp); return; }", t);
+            emit("{ " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; if (__builtin_expect(r[RSP] == entry_rsp, 1)) api->tail(c); else api->bail(c, entry_rsp); return; }", t);
         }
     }
 }
@@ -616,7 +711,7 @@ static void jump(Range f, uint64_t t, int unconditional) {
 /* The instruction in the interpreter: state spilled, flags in cpu->flags; an unexpected next rip
  * dispatches. Also the slow path of translations (division faults). */
 static void emit_interp(uint64_t off, const BbInsn *in, int slow_path) {
-    emit("/* %s */ { " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; const uint64_t n = rc->step(c); %s fl = c->flags;"
+    emit("/* %s */ { " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; const uint64_t n = api->step(c); %s fl = c->flags;"
          " if (__builtin_expect(n != B + 0x%" PRIx64 "ull, 0)) { dn = n; goto L_dispatch; } }",
          ZydisMnemonicGetString((ZydisMnemonic)in->mnemonic), off, slow_path ? RELOAD_IF : RELOAD, off + in->length);
 }
@@ -761,14 +856,14 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         if (d->type == OP_REG && d->kind != RK_GPR) return 0;
         if (!read_op(off, in, d, 8, &b)) return 0;
         if (d->type == OP_IMM) b = str("0x%" PRIx64 "ull", (uint64_t)d->disp);
-        emit("{ const uint64_t v = %s; r[RSP] -= 8; %s(r[RSP], 8, v); }\n", b.s, st_fn(priv_stack_flag()));
+        emit("{ const uint64_t v = %s; r[RSP] -= 8; %s(r[RSP], 8, v); }\n", b.s, cs_st_fn());
         return 1;
     case M(POP):
         if (!gpr(d) || d->size != 8) return 0;
-        emit("{ const uint64_t v = %s(r[RSP], 8); r[RSP] += 8; r[%d] = v; }\n", ld_fn(priv_stack_flag(), 0), d->reg);
+        emit("{ const uint64_t v = %s(r[RSP], 8); r[RSP] += 8; r[%d] = v; }\n", cs_ld_fn(), d->reg);
         return 1;
     case M(LEAVE):
-        emit("r[RSP] = r[RBP]; r[RBP] = %s(r[RSP], 8); r[RSP] += 8;\n", ld_fn(priv_stack_flag(), 0));
+        emit("r[RSP] = r[RBP]; r[RBP] = %s(r[RSP], 8); r[RSP] += 8;\n", cs_ld_fn());
         return 1;
     case M(JMP):
         if (d->type == OP_IMM) {
@@ -781,15 +876,17 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         ++stats[1];
         return 1;
     case M(CALL): {
+        const int noret = no_return(off, in);
         if (d->type == OP_IMM) {
             /* A recompiled callee directly, when the program filled its slot (the game: the ones it
              * runs; the replay leaves them empty and answers each call from the record). */
             const uint64_t t = off + (uint64_t)d->disp;
             if (annotation(t)) emit("/* %s */ ", annotation(t));
             if (is_recompiled(t)) {
-                emit("{ extern RcFn d_%" PRIx64 "; " SPILL " if (__builtin_expect(d_%" PRIx64 " != 0, 1)) { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
-                     "ull); c->rip = B + 0x%" PRIx64 "ull; d_%" PRIx64 "(c); } else rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64
-                     "ull); " RELOAD " fl = c->flags; fk = FK_CPU; }\n", t, t, st_ret_fn(), next, t, t, t, next);
+                emit("{ extern RcFn d_%" PRIx64 "; const RcFn fn = d_%" PRIx64 "; " SPILL " if (__builtin_expect(fn != 0, 1)) { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
+                     "ull); c->rip = B + 0x%" PRIx64 "ull; fn(c); } else api->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64
+                     "ull); %s }\n", t, t, st_ret_fn(), next, t, t, next,
+                     noret ? "__builtin_trap();" : RELOAD " fl = c->flags; fk = FK_CPU;");
                 return 1;
             }
             const char *iname = import_name(t);
@@ -801,14 +898,15 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
                     emit("{ const int64_t qa = (int64_t)r[RDI], qb = (int64_t)r[RSI]; "
                          "if (__builtin_expect(qb != 0 && !(qa == INT64_MIN && qb == -1), 1)) { "
                          "r[RAX] = (uint64_t)(qa / qb); r[RDX] = (uint64_t)(qa %% qb); } else { "
-                         SPILL " rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64 "ull); " RELOAD_IF " fl = c->flags; } fk = FK_CPU; }\n", t, next);
+                         SPILL " api->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64 "ull); " RELOAD_IF " fl = c->flags; } fk = FK_CPU; }\n", t, next);
                     return 1;
                 }
-                emit("{ static uint64_t di_host; const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
-                     "const uint64_t ok = __atomic_load_n(&di_host, __ATOMIC_RELAXED); "
-                     "if (__builtin_expect(fp && (fp == ok || (rc->is_host && rc->is_host(fp) && (__atomic_store_n(&di_host, fp, __ATOMIC_RELAXED), 1))), 1)) { ", got);
+                emit("{ extern uint64_t di_%" PRIx64 "; const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
+                     "const uint64_t ok = __atomic_load_n(&di_%" PRIx64 ", __ATOMIC_RELAXED); "
+                     "if (__builtin_expect(fp && (fp == ok || (api->is_host && api->is_host(fp) && (__atomic_store_n(&di_%" PRIx64 ", fp, __ATOMIC_RELAXED), 1))), 1)) { ",
+                     t, got, t, t);
                 emit_direct_import_body(di);
-                emit(" } else { " SPILL " rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64 "ull); " RELOAD_IF " fl = c->flags; } fk = FK_CPU; }\n", t, next);
+                emit(" } else { " SPILL " api->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64 "ull); " RELOAD_IF " fl = c->flags; } fk = FK_CPU; }\n", t, next);
                 return 1;
             }
             b = str("B + 0x%" PRIx64 "ull", t);
@@ -816,7 +914,8 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         } else if (!read_op(off, in, d, 8, &b)) {
             return 0;
         }
-        emit("{ const uint64_t t = %s; " SPILL " rc->call(c, t, B + 0x%" PRIx64 "ull); " RELOAD " fl = c->flags; fk = FK_CPU; }\n", b.s, next);
+        emit("{ const uint64_t t = %s; " SPILL " api->call(c, t, B + 0x%" PRIx64 "ull); %s }\n",
+             b.s, next, noret ? "__builtin_trap();" : RELOAD " fl = c->flags; fk = FK_CPU;");
         return 1;
     }
     case M(RET): {
@@ -2313,6 +2412,8 @@ static Insn *decode(Function fn, size_t *count) {
     size_t pending = 0;
     table_target_count = 0;
     computed_jump = 0;
+    uint64_t *ind_jmps = NULL;
+    size_t ind_jmp_count = 0;
     work[pending++] = fn.offset;
     while (pending) {
         uint64_t off = work[--pending];
@@ -2337,7 +2438,10 @@ static Insn *decode(Function fn, size_t *count) {
                 }
                 if (m == M(JMP) && in->op[0].type == OP_REG) {
                     if (pending + 4096 < work_capacity && jump_table(fn, list, n, work, &pending, seen)) ++tables_decoded;
-                    else computed_jump = 1, ++jumps_left;
+                    else {
+                        ind_jmps = realloc(ind_jmps, (ind_jmp_count + 1) * sizeof(*ind_jmps));
+                        ind_jmps[ind_jmp_count++] = off;
+                    }
                 }
                 /* No fall-through after these. */
                 if (!falls_through(off, in)) ended = 2;
@@ -2349,6 +2453,33 @@ static Insn *decode(Function fn, size_t *count) {
     free(work);
     free(seen);
     qsort(list, n, sizeof(*list), insn_order);
+    if (ind_jmp_count) {
+        uint64_t *bt = malloc((n + table_target_count + 1) * sizeof(*bt));
+        size_t bt_count = 0;
+        for (size_t i = 0; i < table_target_count; ++i) bt[bt_count++] = table_targets[i];
+        for (size_t i = 0; i < n; ++i) {
+            const BbInsn *in = &list[i].in;
+            const int cc = cc_of(in->mnemonic);
+            if (((cc >= 0 && cc < 16) || in->mnemonic == M(JMP) || in->mnemonic == M(JRCXZ) ||
+                 in->mnemonic == M(JECXZ) || in->mnemonic == M(LOOP) || in->mnemonic == M(LOOPE) ||
+                 in->mnemonic == M(LOOPNE)) && in->op[0].type == OP_IMM) {
+                const uint64_t t = list[i].off + (uint64_t)in->op[0].disp;
+                if (t >= fn.offset && t < fn.offset + fn.size) bt[bt_count++] = t;
+            }
+        }
+        qsort(bt, bt_count, sizeof(*bt), by_offset);
+        for (size_t k = 0; k < ind_jmp_count; ++k) {
+            const Insn *found = bsearch(&ind_jmps[k], list, n, sizeof(*list), by_offset);
+            if (found && tso_is_epilogue_indirect_tail_at(list, n, (size_t)(found - list), bt, bt_count)) {
+                ++epilogue_ind_tails;
+            } else {
+                computed_jump = 1;
+                ++jumps_left;
+            }
+        }
+        free(bt);
+        free(ind_jmps);
+    }
     if (getenv("BB_RECOMP_OVERLAPS"))
         for (size_t i = 0; i + 1 < n; ++i)
             if (list[i].off + list[i].in.length > list[i + 1].off) {
@@ -2801,18 +2932,19 @@ static void generate(Function fn, uint64_t *stats) {
     func_ordered = snippet_mode || !tso_sync || !relaxed_safe(list, count);
     for (size_t ap_i = 0; ap_i < active_patch_count && !func_ordered; ++ap_i) /* patched code runs here too */
         if (!relaxed_safe(active_patches[ap_i].insns, active_patches[ap_i].count)) func_ordered = 1;
+    TsoPatchSpan *tsp = NULL;
     if (!snippet_mode && tso_stack) {
-        TsoPatchSpan *tsp = active_patch_count ? malloc(active_patch_count * sizeof(*tsp)) : NULL;
+        tsp = active_patch_count ? malloc(active_patch_count * sizeof(*tsp)) : NULL;
         for (size_t ap_i = 0; ap_i < active_patch_count; ++ap_i)
             tsp[ap_i] = (TsoPatchSpan){active_patches[ap_i].insns, active_patches[ap_i].count,
                                        active_patches[ap_i].start_idx};
         func_tso_stack = analyze_stack_frame(list, count, targets, target_count, tsp,
                                              active_patch_count, computed_jump, f.start, f.end);
-        free(tsp);
         if (func_tso_stack.stack_private) ++stack_private_funcs;
         if (func_tso_stack.fp_valid) ++fp_valid_funcs;
+        if (func_tso_stack.callee_save_private && !func_tso_stack.stack_private) ++callee_save_funcs;
     } else {
-        func_tso_stack = (TsoStackInfo){0, 0, 0};
+        func_tso_stack = (TsoStackInfo){0, 0, 0, 0, 0, 0, 0};
     }
     if (!snippet_mode) { if (func_ordered) ++ordered_funcs; else ++relaxed_funcs; }
     /* Vector registers in locals: the ones the instructions name (non-VEX blendv reads xmm0). */
@@ -2863,7 +2995,7 @@ static void generate(Function fn, uint64_t *stats) {
         const Insn *x = &list[i];
         starts[i] = ftell(out) - body;
         if (bsearch(&x->off, targets, target_count, sizeof(*targets), by_offset)) emit("L_%" PRIx64 ": ", x->off);
-        if (trace_points) emit("RC_VOUT c->flags = fl; rc->trace(0x%" PRIx64 ", r, c); ", x->off);
+        if (trace_points) emit("RC_VOUT c->flags = fl; api->trace(0x%" PRIx64 ", r, c); ", x->off);
         for (size_t ap_i = 0; ap_i < active_patch_count; ++ap_i) {
             const ActivePatch *ap = &active_patches[ap_i];
             if (ap->start_idx != i) continue;
@@ -2879,6 +3011,7 @@ static void generate(Function fn, uint64_t *stats) {
             emit(") { ");
             int ok = 1;
             const TsoMemStats p_saved = tso_mem;
+            current_cs_priv = 0;
             for (size_t k = 0; k < ap->count; ++k) {
                 uint64_t pstats[3] = {0, 0, 0};
                 if (!translate(f, ap->insns[k].off, &ap->insns[k].in, pstats)) { ok = 0; break; }
@@ -2903,6 +3036,11 @@ static void generate(Function fn, uint64_t *stats) {
         const long mark = ftell(out);
         const TsoMemStats m_saved = tso_mem;
         pending_redir_site = 0;
+        current_cs_priv = (!snippet_mode && tso_stack && func_tso_stack.callee_save_private &&
+                           !func_tso_stack.stack_private && !has_patch[i])
+            ? tso_is_callee_save_insn(func_tso_stack, list, count, i, tsp, active_patch_count,
+                                      targets, target_count, f.start, f.end)
+            : 0;
         if (translate(f, x->off, &x->in, stats)) {
             if (pending_redir_site) record_live_site(pending_redir_site >> 8, (uint8_t)(pending_redir_site & 0xffu));
             ++stats[0];
@@ -2913,6 +3051,7 @@ static void generate(Function fn, uint64_t *stats) {
             emit_interp(x->off, &x->in, 0);
             emit("\n");
         }
+        current_cs_priv = 0;
         const uint64_t next = x->off + x->in.length;
         const int to = falls_to(list, count, i, f);
         if (to == 1) emit("goto L_%" PRIx64 "; /* not the next one in address order */\n", next);
@@ -2992,7 +3131,8 @@ static void generate(Function fn, uint64_t *stats) {
     }
     uint32_t entry = live_in[0] | 1u << RSP; /* entry_rsp */
     for (size_t e = evs[count]; e < event_count; ++e) entry |= events[e].mask;
-    emit("    const uint64_t B = rc->image_base;\n");
+    emit("    const RcApi *const api = rc;\n");
+    emit("    const uint64_t B = api->image_base;\n");
     if (!snippet_mode && base) emit("    __builtin_assume((B & 4095) == 0);\n");
     emit("    uint64_t r[16];\n    BbVec xmm[16];\n   ");
     sync_copy(out, entry, 1);
@@ -3058,9 +3198,10 @@ static void generate(Function fn, uint64_t *stats) {
     emit("    default: break;\n    }\n   ");
     sync_copy(out, dirty_out, 0);
     emit(" " FLAGS_OUT "\n    c->rip = dn;\n");
-    emit("    if ((dn - B >= 0x%" PRIx64 "ull && dn - B < 0x%" PRIx64 "ull) || r[RSP] != entry_rsp) rc->bail(c, entry_rsp); /* the translator */\n", f.start, f.end);
-    emit("    else rc->tail(c); /* out of the function, the stack as at its entry: a tail call */\n}\n");
+    emit("    if ((dn - B >= 0x%" PRIx64 "ull && dn - B < 0x%" PRIx64 "ull) || r[RSP] != entry_rsp) api->bail(c, entry_rsp); /* the translator */\n", f.start, f.end);
+    emit("    else api->tail(c); /* out of the function, the stack as at its entry: a tail call */\n}\n");
     if (trace_points) emit("#undef RC_VOUT\n");
+    free(tsp);
     free(active_patches);
     free(live_in);
     free(dirty_in);
@@ -3272,6 +3413,11 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < function_count; ++i)
         emit("void f_%" PRIx64 "(BbCpu *c);\n__attribute__((visibility(\"hidden\"))) RcFn d_%" PRIx64 ";\n",
              functions[i].offset, functions[i].offset);
+    for (size_t i = 0; i < import_count; ++i) {
+        const DirectImportKind di = direct_import_kind(imports[i].name);
+        if (direct_imports && di != DI_NONE && di != DI_LDIV)
+            emit("__attribute__((visibility(\"hidden\"))) uint64_t di_%" PRIx64 ";\n", imports[i].stub);
+    }
     emit("\nstatic const RcFunction table[] = {\n");
     for (size_t i = 0; i < function_count; ++i)
         emit("    {0x%" PRIx64 ", %" PRIu64 ", 0x%" PRIx64 "ull, f_%" PRIx64 ", &d_%" PRIx64 "},\n", functions[i].offset,
@@ -3284,19 +3430,22 @@ int main(int argc, char **argv) {
     emit("    0,\n};\n\n__attribute__((visibility(\"default\"))) const RcFunction *bb_recomp_init(const RcApi *api, size_t *count) {\n");
     emit("    rc = api;\n    *count = sizeof(table) / sizeof(table[0]);\n    return table;\n}\n");
     fclose(out);
-    const uint64_t tso_relaxed = tso_mem.ro + tso_mem.stack + tso_mem.ret + tso_mem.func;
-    printf("%zu functions (%llu ordered, %llu relaxed; stack_private %llu, fp_valid %llu; direct imports %s; dead-flag elim %s: %" PRIu64 "/%" PRIu64 " = %.1f%%), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " indirect jumps left\n",
+    const uint64_t tso_relaxed = tso_mem.ro + tso_mem.stack + tso_mem.cs + tso_mem.ret + tso_mem.func;
+    printf("%zu functions (%llu ordered, %llu relaxed; stack_private %llu, callee_save_only %llu, fp_valid %llu, ro_got %zu; direct imports %s; dead-flag elim %s: %" PRIu64 "/%" PRIu64 " = %.1f%%), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " epilogue ind tails, %" PRIu64 " indirect jumps left\n",
            function_count, (unsigned long long)ordered_funcs, (unsigned long long)relaxed_funcs,
-           (unsigned long long)stack_private_funcs, (unsigned long long)fp_valid_funcs,
+           (unsigned long long)stack_private_funcs, (unsigned long long)callee_save_funcs,
+           (unsigned long long)fp_valid_funcs, ro_got_count,
            direct_imports ? "on" : "off",
            dead_flags_enabled ? "on" : "off", flag_writes_killed, flag_writes_total,
            flag_writes_total ? 100.0 * (double)flag_writes_killed / (double)flag_writes_total : 0.0,
-           stats[2], stats[0], stats[2] ? 100.0 * (double)stats[0] / (double)stats[2] : 0.0, files, tables_decoded, jumps_left);
-    printf("generated plain accesses (%s): %" PRIu64 "/%" PRIu64 " (%.2f%%) — stack %" PRIu64 " (%.2f%%), ret %" PRIu64 " (%.2f%%), ro %" PRIu64 " (%.2f%%), func %" PRIu64 " (%.2f%%), live %" PRIu64 "\n",
+           stats[2], stats[0], stats[2] ? 100.0 * (double)stats[0] / (double)stats[2] : 0.0, files,
+           tables_decoded, (unsigned long long)epilogue_ind_tails, jumps_left);
+    printf("generated plain accesses (%s): %" PRIu64 "/%" PRIu64 " (%.2f%%) — stack %" PRIu64 " (%.2f%%), cs %" PRIu64 " (%.2f%%), ret %" PRIu64 " (%.2f%%), ro %" PRIu64 " (%.2f%%), func %" PRIu64 " (%.2f%%), live %" PRIu64 "\n",
            tso_sync ? "sync" : (tso_stack ? "stack" : "strict"),
            tso_relaxed, tso_mem.total,
            tso_mem.total ? 100.0 * (double)tso_relaxed / (double)tso_mem.total : 0.0,
            tso_mem.stack, tso_mem.total ? 100.0 * (double)tso_mem.stack / (double)tso_mem.total : 0.0,
+           tso_mem.cs, tso_mem.total ? 100.0 * (double)tso_mem.cs / (double)tso_mem.total : 0.0,
            tso_mem.ret, tso_mem.total ? 100.0 * (double)tso_mem.ret / (double)tso_mem.total : 0.0,
            tso_mem.ro, tso_mem.total ? 100.0 * (double)tso_mem.ro / (double)tso_mem.total : 0.0,
            tso_mem.func, tso_mem.total ? 100.0 * (double)tso_mem.func / (double)tso_mem.total : 0.0,
