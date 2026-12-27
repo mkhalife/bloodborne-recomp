@@ -95,6 +95,9 @@ pgo_clang_ver=$(clang "${arch[@]+"${arch[@]}"}" --version | head -n 1)
 if [[ $pgo_mode == generate ]]; then
     obj_dir=out/recomp/obj-pgo-gen
     mkdir -p "$obj_dir"
+    # Disable PGO counter register promotion to avoid exponential recursion in LLVM's
+    # PGOCounterPromoter::getMaxNumOfPromotionsInLoop on deeply nested recompiled loops.
+    pgo_cflags+=(-mllvm -do-counter-promotion=false)
     if [[ -n $pgo_dir ]]; then
         pgo_cflags+=(-fprofile-generate="$pgo_dir")
         pgo_ldflags+=(-fprofile-generate="$pgo_dir")
@@ -102,7 +105,7 @@ if [[ $pgo_mode == generate ]]; then
         pgo_cflags+=(-fprofile-generate)
         pgo_ldflags+=(-fprofile-generate)
     fi
-    stamp="generate|O=${OPT:-2}|arch=${arch[*]-}|cc=$pgo_clang_ver|dir=$pgo_dir"
+    stamp="generate|O=${OPT:-2}|arch=${arch[*]-}|cc=$pgo_clang_ver|dir=$pgo_dir|counter-promotion=0"
 elif [[ $pgo_mode == use ]]; then
     obj_dir=out/recomp/obj-pgo-use
     mkdir -p "$obj_dir"

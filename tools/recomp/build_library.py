@@ -259,8 +259,10 @@ def compile_all(kit, clang, resource, build, jobs, compiler, pgo):
     extra_cflags = []
     salt_parts = [compiler, ' '.join(map(str, CFLAGS))]
     if pgo['mode'] == 'generate':
+        # Avoid exponential recursion in LLVM PGOCounterPromoter::getMaxNumOfPromotionsInLoop.
+        extra_cflags.extend(['-mllvm', '-do-counter-promotion=false'])
         extra_cflags.append(f"-fprofile-generate={pgo['pgo_dir']}" if pgo['pgo_dir'] else '-fprofile-generate')
-        salt_parts.append('pgo=generate:' + pgo['pgo_dir'])
+        salt_parts.append('pgo=generate:counter-promotion=0:' + pgo['pgo_dir'])
     elif pgo['mode'] == 'use':
         extra_cflags.extend([
             f"-fprofile-use={pgo['data_path']}",
