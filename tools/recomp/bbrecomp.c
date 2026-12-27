@@ -9,6 +9,7 @@
  * unknown place goes back to the translator (rc->bail) or, out of the function, is a tail call
  * (rc->tail). */
 #include "cpu/trace.h"
+#include "tso_stack.h"
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -43,27 +44,65 @@ static int is_ro_offset(uint64_t off) {
     return 0;
 }
 
+static int snippet_mode;
 static int tso_sync;
+static int tso_stack;
 static int direct_imports;
 static int dead_flags_enabled = 1;
 static uint64_t flag_writes_total, flag_writes_killed;
 static int func_ordered = 1;
-static uint64_t ordered_funcs, relaxed_funcs;
+static TsoStackInfo func_tso_stack;
+static uint64_t ordered_funcs, relaxed_funcs, stack_private_funcs, fp_valid_funcs;
+enum { TSO_STACK_RSP = 1, TSO_STACK_PRIV = 2 };
+typedef struct {
+    uint64_t total, ro, stack, ret, func, live;
+} TsoMemStats;
+static TsoMemStats tso_mem;
+static void tso_count(uint64_t *bucket) {
+    if (snippet_mode) return;
+    ++tso_mem.total;
+    if (bucket) ++(*bucket);
+}
+static int priv_stack_flag(void) {
+    return TSO_STACK_RSP | (func_tso_stack.stack_private ? TSO_STACK_PRIV : 0);
+}
 static const char *ld_fn(int stack, int ro) {
-    if (ro) return "rc_ld_ro";
-    if (!func_ordered) return "rc_ld_plain";
-    return stack ? "rc_lds" : "rc_ld";
+    if (ro) { tso_count(&tso_mem.ro); return "rc_ld_ro"; }
+    if (!func_ordered) { tso_count(&tso_mem.func); return "rc_ld_plain"; }
+    if (stack & TSO_STACK_PRIV) { tso_count(&tso_mem.stack); return "rc_ld_plain"; }
+    tso_count(NULL);
+    return (stack & TSO_STACK_RSP) ? "rc_lds" : "rc_ld";
 }
 static const char *st_fn(int stack) {
-    if (!func_ordered) return "rc_st_plain";
-    return stack ? "rc_sts" : "rc_st";
+    if (!func_ordered) { tso_count(&tso_mem.func); return "rc_st_plain"; }
+    if (stack & TSO_STACK_PRIV) { tso_count(&tso_mem.stack); return "rc_st_plain"; }
+    tso_count(NULL);
+    return (stack & TSO_STACK_RSP) ? "rc_sts" : "rc_st";
 }
-static const char *vld_fn(int ro) {
-    if (ro) return "rc_vld_ro";
-    return func_ordered ? "rc_vld" : "rc_vld_plain";
+static const char *ld_ret_fn(void) {
+    if (!func_ordered) { tso_count(&tso_mem.func); return "rc_ld_plain"; }
+    if (tso_stack && !snippet_mode) { tso_count(&tso_mem.ret); return "rc_ld_plain"; }
+    tso_count(NULL);
+    return "rc_lds";
 }
-static const char *vst_fn(void) {
-    return func_ordered ? "rc_vst" : "rc_vst_plain";
+static const char *st_ret_fn(void) {
+    if (!func_ordered) { tso_count(&tso_mem.func); return "rc_st_plain"; }
+    if (tso_stack && !snippet_mode) { tso_count(&tso_mem.ret); return "rc_st_plain"; }
+    tso_count(NULL);
+    return "rc_sts";
+}
+static const char *vld_fn(int ro, int stack) {
+    if (ro) { tso_count(&tso_mem.ro); return "rc_vld_ro"; }
+    if (!func_ordered) { tso_count(&tso_mem.func); return "rc_vld_plain"; }
+    if (stack & TSO_STACK_PRIV) { tso_count(&tso_mem.stack); return "rc_vld_plain"; }
+    tso_count(NULL);
+    return "rc_vld";
+}
+static const char *vst_fn(int stack) {
+    if (!func_ordered) { tso_count(&tso_mem.func); return "rc_vst_plain"; }
+    if (stack & TSO_STACK_PRIV) { tso_count(&tso_mem.stack); return "rc_vst_plain"; }
+    tso_count(NULL);
+    return "rc_vst";
 }
 
 static void map_image(const char *path) {
@@ -173,7 +212,6 @@ static Str str(const char *format, ...) {
 }
 static uint64_t mask(int size) { return size >= 8 ? ~UINT64_C(0) : (UINT64_C(1) << (size * 8)) - 1; }
 
-static int snippet_mode;
 static uint64_t *redirect_sites;
 static size_t redirect_count;
 typedef struct { uint64_t offset; uint8_t bytes[16]; uint8_t size; } LivePatch;
@@ -279,9 +317,12 @@ static int rip_ro(uint64_t off, const BbInsn *in, const BbOp *op) {
 }
 /* The vector load for a memory operand: in a relaxed function a live redirect site still needs a
  * volatile load (rc_vld_live); ordered functions use the ordered load, which is volatile too. */
-static const char *vld_op_fn(uint64_t off, const BbInsn *in, const BbOp *op) {
-    if (!func_ordered && op->base == 0xfe && is_redirect_site(off, NULL)) return "rc_vld_live";
-    return vld_fn(rip_ro(off, in, op));
+static const char *vld_op_fn(uint64_t off, const BbInsn *in, const BbOp *op, int stack) {
+    if (!func_ordered && op->base == 0xfe && is_redirect_site(off, NULL)) {
+        tso_count(&tso_mem.live);
+        return "rc_vld_live";
+    }
+    return vld_fn(rip_ro(off, in, op), stack);
 }
 
 /* The address of a memory operand (image offsets for rip-relative); 0: not translatable. */
@@ -303,7 +344,8 @@ static int address(uint64_t off, const BbInsn *in, const BbOp *op, Str *s, int *
         if (op->index != 0xff) n += (size_t)snprintf(text + n, sizeof(text) - n, " + r[%d] * %d", op->index, op->scale);
         n += (size_t)snprintf(text + n, sizeof(text) - n, ")");
     }
-    *stack = op->base == RSP && op->index == 0xff;
+    *stack = (op->base == RSP && op->index == 0xff ? TSO_STACK_RSP : 0) |
+             (tso_op_is_priv_stack(func_tso_stack, op) ? TSO_STACK_PRIV : 0);
     *s = str("%s", text);
     return 1;
 }
@@ -554,7 +596,7 @@ static void jump(Range f, uint64_t t, int unconditional) {
                  "const uint64_t ret = %s(r[RSP], 8); r[RSP] += 8; " SPILL " c->rip = ret; return; } "
                  SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; "
                  "if (__builtin_expect(r[RSP] == entry_rsp, 1)) rc->tail(c); else rc->bail(c, entry_rsp); return; }",
-                 iname, ld_fn(1, 0), t);
+                 iname, ld_ret_fn(), t);
         } else if (di != DI_NONE) {
             emit("/* %s (direct tail) */ { static uint64_t di_host; const uint64_t fp = rc_ld_plain(B + 0x%" PRIx64 "ull, 8); "
                  "const uint64_t ok = __atomic_load_n(&di_host, __ATOMIC_RELAXED); "
@@ -564,7 +606,7 @@ static void jump(Range f, uint64_t t, int unconditional) {
             emit(" const uint64_t ret = %s(r[RSP], 8); r[RSP] += 8; " SPILL " c->rip = ret; return; } "
                  SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; "
                  "if (__builtin_expect(r[RSP] == entry_rsp, 1)) rc->tail(c); else rc->bail(c, entry_rsp); return; }",
-                 ld_fn(1, 0), t);
+                 ld_ret_fn(), t);
         } else {
             emit("{ " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; if (__builtin_expect(r[RSP] == entry_rsp, 1)) rc->tail(c); else rc->bail(c, entry_rsp); return; }", t);
         }
@@ -719,14 +761,14 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         if (d->type == OP_REG && d->kind != RK_GPR) return 0;
         if (!read_op(off, in, d, 8, &b)) return 0;
         if (d->type == OP_IMM) b = str("0x%" PRIx64 "ull", (uint64_t)d->disp);
-        emit("{ const uint64_t v = %s; r[RSP] -= 8; %s(r[RSP], 8, v); }\n", b.s, st_fn(1));
+        emit("{ const uint64_t v = %s; r[RSP] -= 8; %s(r[RSP], 8, v); }\n", b.s, st_fn(priv_stack_flag()));
         return 1;
     case M(POP):
         if (!gpr(d) || d->size != 8) return 0;
-        emit("{ const uint64_t v = %s(r[RSP], 8); r[RSP] += 8; r[%d] = v; }\n", ld_fn(1, 0), d->reg);
+        emit("{ const uint64_t v = %s(r[RSP], 8); r[RSP] += 8; r[%d] = v; }\n", ld_fn(priv_stack_flag(), 0), d->reg);
         return 1;
     case M(LEAVE):
-        emit("r[RSP] = r[RBP]; r[RBP] = %s(r[RSP], 8); r[RSP] += 8;\n", ld_fn(1, 0));
+        emit("r[RSP] = r[RBP]; r[RBP] = %s(r[RSP], 8); r[RSP] += 8;\n", ld_fn(priv_stack_flag(), 0));
         return 1;
     case M(JMP):
         if (d->type == OP_IMM) {
@@ -747,7 +789,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
             if (is_recompiled(t)) {
                 emit("{ extern RcFn d_%" PRIx64 "; " SPILL " if (__builtin_expect(d_%" PRIx64 " != 0, 1)) { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
                      "ull); c->rip = B + 0x%" PRIx64 "ull; d_%" PRIx64 "(c); } else rc->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64
-                     "ull); " RELOAD " fl = c->flags; fk = FK_CPU; }\n", t, t, st_fn(1), next, t, t, t, next);
+                     "ull); " RELOAD " fl = c->flags; fk = FK_CPU; }\n", t, t, st_ret_fn(), next, t, t, t, next);
                 return 1;
             }
             const char *iname = import_name(t);
@@ -779,7 +821,7 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
     }
     case M(RET): {
         const uint64_t pop = 8 + (in->count && d->type == OP_IMM ? (uint64_t)d->disp : 0);
-        emit("{ const uint64_t t = %s(r[RSP], 8); r[RSP] += %" PRIu64 "; " SPILL " c->rip = t; return; }\n", ld_fn(1, 0), pop);
+        emit("{ const uint64_t t = %s(r[RSP], 8); r[RSP] += %" PRIu64 "; " SPILL " c->rip = t; return; }\n", ld_ret_fn(), pop);
         return 1;
     }
     default:
@@ -871,7 +913,7 @@ static int vread(uint64_t off, const BbInsn *in, const BbOp *op, Str *v) {
         Str a;
         int stack;
         if (!address(off, in, op, &a, &stack)) return 0;
-        *v = str("%s(%s, %d)", vld_op_fn(off, in, op), a.s, op->size);
+        *v = str("%s(%s, %d)", vld_op_fn(off, in, op, stack), a.s, op->size);
         return 1;
     }
     if (gpr(op)) {
@@ -890,7 +932,7 @@ static int vwrite(uint64_t off, const BbInsn *in, const BbOp *op, const char *v,
         Str a;
         int stack;
         if (!address(off, in, op, &a, &stack)) return 0;
-        *s = str("%s(%s, %d, %s);", vst_fn(), a.s, op->size, v);
+        *s = str("%s(%s, %d, %s);", vst_fn(stack), a.s, op->size, v);
         return 1;
     }
     return 0;
@@ -947,7 +989,7 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
             Str ad;
             int stack;
             if (!vread(off, in, &in->op[in->count - 1], &a) || !address(off, in, d, &ad, &stack)) return 0;
-            emit("%s(%s, %d, %s);\n", vst_fn(), ad.s, bytes, a.s);
+            emit("%s(%s, %d, %s);\n", vst_fn(stack), ad.s, bytes, a.s);
             return 1;
         }
         if (!vreg(d)) return 0;
@@ -962,7 +1004,7 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
             Str ad;
             int stack;
             if (!address(off, in, src, &ad, &stack)) return 0;
-            const char *fn = vld_op_fn(off, in, src);
+            const char *fn = vld_op_fn(off, in, src, stack);
             if (in->vex) emit("rc_vset(&xmm[%d], %s(%s, %d), 16, 1);\n", d->reg, fn, ad.s, bytes);
             else emit("{ const BbVec rr = %s(%s, %d); memcpy(xmm[%d].b, rr.b, 16); }\n", fn, ad.s, bytes, d->reg);
             return 1;
@@ -1162,7 +1204,7 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
             Str ad;
             int stack;
             if (!address(off, in, d, &ad, &stack)) return 0;
-            emit("%s(%s, %d, %s);\n", vst_fn(), ad.s, bytes, a.s);
+            emit("%s(%s, %d, %s);\n", vst_fn(stack), ad.s, bytes, a.s);
             return 1;
         }
         Str wr;
@@ -1950,7 +1992,7 @@ static int translate_bits(uint64_t off, const BbInsn *in) {
 /* The instructions of [start, start + size) the code reaches from the entry: fall-through, direct
  * jumps and branches inside the function (data between them, such as jump tables, is never decoded;
  * a place only an indirect jump reaches goes back to the translator). Sorted by offset. */
-typedef struct { uint64_t off; BbInsn in; } Insn;
+typedef TsoInsn Insn;
 /* Instructions that need no cross-thread ordering: every memory access is to the function's own
  * stack frame (rsp plus a constant, with rsp never copied and no stack slot's address taken) or
  * to immutable .rodata that no live redirect retargets. Anything else may be shared and keeps
@@ -2318,7 +2360,6 @@ static Insn *decode(Function fn, size_t *count) {
 }
 
 /* Snippet mode (fuzzing, tests/fuzz_recomp.c): one instruction, then a return at its end. */
-static int snippet_mode;
 /* BB_RECOMP_TRACE=1: a trace point before each instruction (replay --lockstep). */
 static int trace_points;
 static uint64_t snippet_line;
@@ -2753,13 +2794,26 @@ static void generate(Function fn, uint64_t *stats) {
     }
     emit("\n/* 0x%" PRIx64 ", %" PRIu64 " bytes, %zu instructions%s%s */\n", fn.offset, fn.size, count,
          annotation(fn.offset) ? ": " : "", annotation(fn.offset) ? annotation(fn.offset) : "");
-    /* Per-function ordering (BB_RECOMP_TSO=sync): every function keeps x86 ordering unless
-     * relaxed_safe() shows it touches only its own unescaped stack frame and immutable .rodata.
+    /* Per-function ordering (BB_RECOMP_TSO=sync): implies stack relaxation and also relaxes every
+     * access in functions where relaxed_safe() shows only unescaped stack and immutable .rodata.
      * Synchronizing through plain movs (C++ acquire/release on x86) cannot be seen in the code,
      * so a function is never relaxed for lacking lock prefixes, fences or sync calls. */
     func_ordered = snippet_mode || !tso_sync || !relaxed_safe(list, count);
     for (size_t ap_i = 0; ap_i < active_patch_count && !func_ordered; ++ap_i) /* patched code runs here too */
         if (!relaxed_safe(active_patches[ap_i].insns, active_patches[ap_i].count)) func_ordered = 1;
+    if (!snippet_mode && tso_stack) {
+        TsoPatchSpan *tsp = active_patch_count ? malloc(active_patch_count * sizeof(*tsp)) : NULL;
+        for (size_t ap_i = 0; ap_i < active_patch_count; ++ap_i)
+            tsp[ap_i] = (TsoPatchSpan){active_patches[ap_i].insns, active_patches[ap_i].count,
+                                       active_patches[ap_i].start_idx};
+        func_tso_stack = analyze_stack_frame(list, count, targets, target_count, tsp,
+                                             active_patch_count, computed_jump, f.start, f.end);
+        free(tsp);
+        if (func_tso_stack.stack_private) ++stack_private_funcs;
+        if (func_tso_stack.fp_valid) ++fp_valid_funcs;
+    } else {
+        func_tso_stack = (TsoStackInfo){0, 0, 0};
+    }
     if (!snippet_mode) { if (func_ordered) ++ordered_funcs; else ++relaxed_funcs; }
     /* Vector registers in locals: the ones the instructions name (non-VEX blendv reads xmm0). */
     vused = 0;
@@ -2824,6 +2878,7 @@ static void generate(Function fn, uint64_t *stats) {
                      ap->patch->offset + (uint64_t)k, ap->patch->bytes[k]);
             emit(") { ");
             int ok = 1;
+            const TsoMemStats p_saved = tso_mem;
             for (size_t k = 0; k < ap->count; ++k) {
                 uint64_t pstats[3] = {0, 0, 0};
                 if (!translate(f, ap->insns[k].off, &ap->insns[k].in, pstats)) { ok = 0; break; }
@@ -2836,6 +2891,7 @@ static void generate(Function fn, uint64_t *stats) {
                 emit("}\n");
                 record_live_site(ap->patch->offset, ap->patch->size);
             } else {
+                tso_mem = p_saved;
                 fseek(out, pmark, SEEK_SET);
                 reject_live_site(ap->patch->offset, ap->patch->size);
                 fprintf(stderr, "bbrecomp: warning: live patch 0x%" PRIx64 " (%u bytes) could not be translated in "
@@ -2845,11 +2901,13 @@ static void generate(Function fn, uint64_t *stats) {
         }
         ++stats[2];
         const long mark = ftell(out);
+        const TsoMemStats m_saved = tso_mem;
         pending_redir_site = 0;
         if (translate(f, x->off, &x->in, stats)) {
             if (pending_redir_site) record_live_site(pending_redir_site >> 8, (uint8_t)(pending_redir_site & 0xffu));
             ++stats[0];
         } else {
+            tso_mem = m_saved;
             fseek(out, mark, SEEK_SET); /* what a translation wrote before it gave up */
             is_interp[i] = 1;
             emit_interp(x->off, &x->in, 0);
@@ -3078,7 +3136,22 @@ int main(int argc, char **argv) {
     static BbCpu warm;
     bbcpu_run(&warm, 0); /* the interpreter's tables */
     trace_points = getenv("BB_RECOMP_TRACE") && getenv("BB_RECOMP_TRACE")[0] == '1';
-    tso_sync = getenv("BB_RECOMP_TSO") && !strcmp(getenv("BB_RECOMP_TSO"), "sync");
+    {
+        const char *tso_env = getenv("BB_RECOMP_TSO");
+        if (!tso_env || !*tso_env || !strcmp(tso_env, "strict") || !strcmp(tso_env, "all") || !strcmp(tso_env, "0")) {
+            tso_stack = 0;
+            tso_sync = 0;
+        } else if (!strcmp(tso_env, "stack")) {
+            tso_stack = 1;
+            tso_sync = 0;
+        } else if (!strcmp(tso_env, "sync")) {
+            tso_stack = 1;
+            tso_sync = 1;
+        } else {
+            fprintf(stderr, "bbrecomp: unknown BB_RECOMP_TSO='%s' (expected strict, all, 0, stack, or sync)\n", tso_env);
+            return 2;
+        }
+    }
     {
         const char *di_env = getenv("BB_RECOMP_DIRECT_IMPORTS");
         direct_imports = !(di_env && di_env[0] == '0');
@@ -3211,10 +3284,22 @@ int main(int argc, char **argv) {
     emit("    0,\n};\n\n__attribute__((visibility(\"default\"))) const RcFunction *bb_recomp_init(const RcApi *api, size_t *count) {\n");
     emit("    rc = api;\n    *count = sizeof(table) / sizeof(table[0]);\n    return table;\n}\n");
     fclose(out);
-    printf("%zu functions (%llu ordered, %llu relaxed; direct imports %s; dead-flag elim %s: %" PRIu64 "/%" PRIu64 " = %.1f%%), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " indirect jumps left\n",
-           function_count, (unsigned long long)ordered_funcs, (unsigned long long)relaxed_funcs, direct_imports ? "on" : "off",
+    const uint64_t tso_relaxed = tso_mem.ro + tso_mem.stack + tso_mem.ret + tso_mem.func;
+    printf("%zu functions (%llu ordered, %llu relaxed; stack_private %llu, fp_valid %llu; direct imports %s; dead-flag elim %s: %" PRIu64 "/%" PRIu64 " = %.1f%%), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " indirect jumps left\n",
+           function_count, (unsigned long long)ordered_funcs, (unsigned long long)relaxed_funcs,
+           (unsigned long long)stack_private_funcs, (unsigned long long)fp_valid_funcs,
+           direct_imports ? "on" : "off",
            dead_flags_enabled ? "on" : "off", flag_writes_killed, flag_writes_total,
            flag_writes_total ? 100.0 * (double)flag_writes_killed / (double)flag_writes_total : 0.0,
            stats[2], stats[0], stats[2] ? 100.0 * (double)stats[0] / (double)stats[2] : 0.0, files, tables_decoded, jumps_left);
+    printf("generated plain accesses (%s): %" PRIu64 "/%" PRIu64 " (%.2f%%) — stack %" PRIu64 " (%.2f%%), ret %" PRIu64 " (%.2f%%), ro %" PRIu64 " (%.2f%%), func %" PRIu64 " (%.2f%%), live %" PRIu64 "\n",
+           tso_sync ? "sync" : (tso_stack ? "stack" : "strict"),
+           tso_relaxed, tso_mem.total,
+           tso_mem.total ? 100.0 * (double)tso_relaxed / (double)tso_mem.total : 0.0,
+           tso_mem.stack, tso_mem.total ? 100.0 * (double)tso_mem.stack / (double)tso_mem.total : 0.0,
+           tso_mem.ret, tso_mem.total ? 100.0 * (double)tso_mem.ret / (double)tso_mem.total : 0.0,
+           tso_mem.ro, tso_mem.total ? 100.0 * (double)tso_mem.ro / (double)tso_mem.total : 0.0,
+           tso_mem.func, tso_mem.total ? 100.0 * (double)tso_mem.func / (double)tso_mem.total : 0.0,
+           tso_mem.live);
     return 0;
 }

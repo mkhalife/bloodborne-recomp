@@ -46,7 +46,7 @@ is translated any more. This repository owns two:
 | Layer | Native | Where it stands | Next |
 |---|---|---|---|
 | [The game's code](layers/game-code.md) | 96% `███████████████████░` | Recompiled and built on the player's device; opt-in, the translator is the default | The runtime's share of the game's main thread (about 11% of its busy time in Iosefka's Clinic: `rc_call` 5%, host calls 3.5%, code left to the translator 2.5%) |
-| [x86 memory ordering](layers/memory-ordering.md) | 0% `░░░░░░░░░░░░░░░░░░░░` | Kept on every access | Only around the engine's synchronization, with the maintainer's conditions: the generator's analysis, a safety case and a long play session |
+| [x86 memory ordering](layers/memory-ordering.md) | 20% `████░░░░░░░░░░░░░░░░` | `BB_RECOMP_TSO=stack` (opt-in, `strict` default): 1,010,733 of 4,954,560 accesses newly plain (20.40%); -23.0% ordered ops on iOS ARM64 sample | Long iPhone play session before defaulting on; shared-memory ordering around engine sync |
 
 Measured with little or no gain ("Where the CPU time goes"): plain accesses to private frames
 gain nothing. Dead arithmetic flag writes are eliminated by default in `bbrecomp` via backward
@@ -97,8 +97,10 @@ again only the files whose C changed:
   arithmetic flag writes are eliminated by a backward flag-liveness pass using exact emitter kill
   masks (preserving `CF` across `INC`/`DEC`, variable `CL` shifts/rotates, and all flags across
   calls/returns/exits/live patches; `BB_RECOMP_DEAD_FLAGS=0` disables it).
-- Memory accesses keep x86's ordering between threads (acquire/release), as the translator's do,
-  the stack's too: the game's jobs write into their creator's stack.
+- Memory accesses keep x86's ordering between threads (acquire/release) by default
+  (`BB_RECOMP_TSO=strict`), as the translator's do, the stack's too: the game's jobs write into
+  their creator's stack. Opt-in `BB_RECOMP_TSO=stack` emits plain accesses for provably-private
+  frames and direct return addresses (and `BB_RECOMP_TSO=sync` adds whole-function relaxation).
 - In C: moves, integer arithmetic and logic (with carry), shifts and rotates, multiplies and
   divisions, bit tests, scans and counts, BMI1, byte swaps, `rdtsc`, conditional sets and moves,
   exchanges, locked operations (compare-and-exchange loops), and the common SSE/AVX moves,
@@ -674,6 +676,8 @@ accesses as two 8-byte `ldapr`/`stlr`; `ldapur`/`stlur` with their offsets (and 
 them); plain accesses for a thread's private stack slots (push, pop, return addresses); plain
 accesses, scalar and vector, to a function's whole frame when no address in it leaves the function
 (13% of the library's accesses; 344% against 345% in three alternating pairs in Iosefka's Clinic).
+(Plain private-stack and return-address accesses are kept behind opt-in `BB_RECOMP_TSO=stack`
+below.)
 Without any barrier on vector accesses (unsafe, measured only) the library took about 2% less CPU
 time per frame: vector barriers are not where ordering costs either. Host functions taking only integers
 (85% of the 2.6 million host calls a second: memcpy, ldiv, memset, the mutexes) called directly
@@ -684,9 +688,16 @@ three alternating pairs.
 the translator's 407%, about 33 points under the ordered library. Those points are the ordering of
 ordinary accesses. Neither the frame (no gain) nor the vector barriers (about 2%) hold them, which
 leaves the scalar accesses to shared memory, where no analysis in the generator can tell which ones
-another thread reads. `BB_RECOMP_TSO=sync` (off by default) therefore relaxes only functions whose
-every access is to their own frame (rsp plus a constant, rsp never copied, no stack address taken)
-or to immutable `.rodata`, live patches included; every other function keeps x86 ordering.
+another thread reads. Two opt-in modes (`strict` remains the default) relax accesses assumed not
+to race across threads (assuming callees do not publish the address of an incoming stack argument):
+`BB_RECOMP_TSO=stack` relaxes provably-private stack-frame accesses and direct
+`CALL`/`RET`/tail-call return addresses across all functions (1,010,733 of 4,954,560 accesses newly
+plain, 20.40%, plus 67,007 `.rodata` loads already plain in `strict` for 1,077,740 / 21.75% total;
+-15.8% `ldapr*`, -30.3% `stlr*`, -24.1% `dmb` on a 10-file iOS ARM64 sample; no Mac M6 wall-clock
+CPU win at the 40 FPS cap). `BB_RECOMP_TSO=sync` enables `stack` and additionally relaxes every
+access in functions whose every access is to their own frame (rsp plus a constant, rsp never copied,
+no stack address taken) or to immutable `.rodata`, live patches included; other functions still
+relax their provably-private stack slots, direct return addresses, and `.rodata` loads.
 
 **Open:** the calls that still go into the translator (9,400 a second in Iosefka's Clinic, from 69,600 before
 the jump-table rules and the host C library calls: nearly all the game's operator new and delete,

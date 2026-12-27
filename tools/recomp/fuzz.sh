@@ -9,6 +9,8 @@ D=${BB_DEPS:-deps}
 CPU="$BBCPU/src/cpu/cpu.c $BBCPU/src/cpu/decode.c $BBCPU/src/cpu/interp.c $BBCPU/src/cpu/interp_vec.c $BBCPU/src/cpu/interp_x87.c $BBCPU/src/cpu/jit_arm64.c
      $BBCPU/src/cpu/record.c $BBCPU/src/cpu/native.c $BBCPU/src/cpu/recomp.c $BBCPU/src/cpu/hostcall.S"
 mkdir -p out/recomp/gen
+clang "${arch[@]}" -O2 -std=gnu11 -Wall -Wextra -Werror -I$D/include -I$BBCPU/src -Itools/recomp tests/test_tso_stack.c -o out/recomp/test_tso_stack
+out/recomp/test_tso_stack
 clang "${arch[@]}" -O2 -std=gnu11 -I$D/include $BBCPU/tools/cpu/encodings.c $D/lib/libZydis.a $D/lib/libZycore.a -o out/recomp/encodings
 out/recomp/encodings out/eboot.elf all 30 > out/recomp/encodings.txt
 clang "${arch[@]}" -O1 -g -std=gnu11 -I$D/include -I$BBCPU/src tools/recomp/bbrecomp.c $CPU $D/lib/libZydis.a $D/lib/libZycore.a -o out/recomp/bbrecomp

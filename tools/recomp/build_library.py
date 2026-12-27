@@ -262,7 +262,8 @@ def main():
     key = {'format': FORMAT, 'recomp': kit.version, 'eboot_sha256': sha256(args.game / 'eboot.bin'),
            'annotations_sha256': sha256(kit.annotations), 'live_sites_sha256': live_sites_sha,
            'live_sites_script_sha256': live_sites_script_sha,
-           'dead_flags': os.environ.get('BB_RECOMP_DEAD_FLAGS', '1')}
+           'dead_flags': os.environ.get('BB_RECOMP_DEAD_FLAGS', '1'),
+           'tso': os.environ.get('BB_RECOMP_TSO') or 'strict'}
     prepare(kit, args.game, build, key)
     version = run([clang, '--version'], 'Reading the compiler version').stdout.splitlines()[0]
     objects = compile_all(kit, clang, resource, build, args.jobs, version)
