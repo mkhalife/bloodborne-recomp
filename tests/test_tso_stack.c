@@ -317,6 +317,73 @@ static void test_edge_cases(void) {
         mk_in(0x04, M(RET), 0, none_op(), none_op()),
     };
     assert(analyze_stack_frame(sub32, 2, NULL, 0, NULL, 0, 0, 0x00, 0x08).stack_private == 0);
+
+    /* 10. Segment-prefixed [rbp-8] and [rsp+8], XCHG [rbp-8] and [rsp+8], and VMASKMOVDQU disable both modes. */
+    BbOp seg_rbp = mk_mem(RBP, -8, 8);
+    seg_rbp.segment = 1; /* FS */
+    TsoInsn seg_fn[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(MOV), 2, mk_reg(RAX, 8), seg_rbp),
+        mk_in(0x0c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sseg = analyze_stack_frame(seg_fn, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14);
+    assert(sseg.stack_private == 0 && sseg.callee_save_private == 0);
+
+    BbOp seg_rsp = mk_mem(RSP, 8, 8);
+    seg_rsp.segment = 1; /* FS */
+    TsoInsn seg_rsp_fn[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x04, M(SUB), 2, mk_reg(RSP, 8), mk_imm(16, 4)),
+        mk_in(0x08, M(MOV), 2, mk_reg(RAX, 8), seg_rsp),
+        mk_in(0x0c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(16, 4)),
+        mk_in(0x10, M(POP), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sseg_rsp = analyze_stack_frame(seg_rsp_fn, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18);
+    assert(sseg_rsp.stack_private == 0 && sseg_rsp.callee_save_private == 0);
+
+    TsoInsn xchg_fn[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(XCHG), 2, mk_mem(RBP, -8, 8), mk_reg(RAX, 8)),
+        mk_in(0x0c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sxchg = analyze_stack_frame(xchg_fn, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14);
+    assert(sxchg.stack_private == 0 && sxchg.callee_save_private == 0);
+
+    TsoInsn xchg_rsp_fn[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x04, M(SUB), 2, mk_reg(RSP, 8), mk_imm(16, 4)),
+        mk_in(0x08, M(XCHG), 2, mk_mem(RSP, 8, 8), mk_reg(RAX, 8)),
+        mk_in(0x0c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(16, 4)),
+        mk_in(0x10, M(POP), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sxchg_rsp = analyze_stack_frame(xchg_rsp_fn, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18);
+    assert(sxchg_rsp.stack_private == 0 && sxchg_rsp.callee_save_private == 0);
+
+    TsoInsn vmask_fn[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(VMASKMOVDQU), 2, xmm0, xmm0),
+        mk_in(0x0c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo svm = analyze_stack_frame(vmask_fn, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14);
+    assert(svm.stack_private == 0 && svm.callee_save_private == 0);
+
+    /* 11. 32-bit and esp, -16 disables stack_private and callee_save_private. */
+    TsoInsn and32[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x04, M(AND), 2, mk_reg(RSP, 4), mk_imm(-16, 4)),
+        mk_in(0x08, M(POP), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x0c, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sand32 = analyze_stack_frame(and32, 4, NULL, 0, NULL, 0, 0, 0x00, 0x10);
+    assert(sand32.stack_private == 0 && sand32.callee_save_private == 0);
 }
 
 static void test_callee_save_private(void) {
