@@ -33,6 +33,9 @@ import json
 import os
 import pathlib
 import platform
+
+# Bump when codegen semantics change in a checkout without a new git commit.
+CODEGEN_SALT = 'v24-a1-vec'
 import re
 import shutil
 import subprocess
@@ -370,7 +373,10 @@ def main():
            'annotations_sha256': sha256(kit.annotations), 'live_sites_sha256': live_sites_sha,
            'live_sites_script_sha256': live_sites_script_sha,
            'dead_flags': os.environ.get('BB_RECOMP_DEAD_FLAGS', '1'),
-           'tso': os.environ.get('BB_RECOMP_TSO') or 'strict'}
+           'tso': os.environ.get('BB_RECOMP_TSO') or 'strict',
+           # Bump whenever codegen semantics change in an uncommitted checkout; object fingerprints
+           # already hash the generated C directly.
+           'codegen_salt': CODEGEN_SALT}
     pgo = pgo_config()
     if pgo['mode'] == 'generate':
         find_profile_runtime(clang, resource)

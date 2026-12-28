@@ -1118,8 +1118,10 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
     case M(ADDSS): case M(VADDSS): case M(SUBSS): case M(VSUBSS): case M(MULSS): case M(VMULSS):
     case M(DIVSS): case M(VDIVSS): case M(MINSS): case M(VMINSS): case M(MAXSS): case M(VMAXSS):
     case M(ADDPD): case M(VADDPD): case M(SUBPD): case M(VSUBPD): case M(MULPD): case M(VMULPD):
-    case M(DIVPD): case M(VDIVPD): case M(ADDSD): case M(VADDSD): case M(SUBSD): case M(VSUBSD):
-    case M(MULSD): case M(VMULSD): case M(DIVSD): case M(VDIVSD): {
+    case M(DIVPD): case M(VDIVPD): case M(MINPD): case M(VMINPD): case M(MAXPD): case M(VMAXPD):
+    case M(ADDSD): case M(VADDSD): case M(SUBSD): case M(VSUBSD):
+    case M(MULSD): case M(VMULSD): case M(DIVSD): case M(VDIVSD):
+    case M(MINSD): case M(VMINSD): case M(MAXSD): case M(VMAXSD): {
         const char *name = ZydisMnemonicGetString((ZydisMnemonic)m);
         const char *base = name[0] == 'v' ? name + 1 : name;
         const int dbl = base[strlen(base) - 1] == 'd', scalar = base[strlen(base) - 2] == 's';
@@ -1319,6 +1321,20 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
                              "const float sum = (p[0] + p[1]) + (p[2] + p[3]); "
                              "for (int k = 0; k < 4; ++k) rr.f[i * 4 + k] = (%d & (1 << k)) ? sum : 0.0f;", imm, imm);
         return vbinary(off, in, w / 16, w, 1, body.s);
+    }
+    case M(DPPD): case M(VDPPD): {
+        const VOps o = vops3(in);
+        if (!o.imm || !vread(off, in, o.s1, &a) || !vread(off, in, o.s2, &b) || !vwrite(off, in, o.dst, "rr", 16, &s)) return 0;
+        const int imm = (int)o.imm->disp & 0xff;
+        emit("{ const BbVec a = %s, b = %s; BbVec rr; memset(&rr, 0, sizeof(rr)); "
+             "const double sum = (%s) + (%s); rr.fd[0] = %s; rr.fd[1] = %s; %s }\n",
+             a.s, b.s,
+             (imm & 0x10) ? "a.fd[0] * b.fd[0]" : "0.0",
+             (imm & 0x20) ? "a.fd[1] * b.fd[1]" : "0.0",
+             (imm & 1) ? "sum" : "0.0",
+             (imm & 2) ? "sum" : "0.0",
+             s.s);
+        return 1;
     }
     case M(INSERTPS): case M(VINSERTPS): {
         const VOps o = vops3(in);
@@ -1619,7 +1635,8 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
     case M(MASKMOVDQU): case M(VMASKMOVDQU):
         if (in->count >= 3 && in->op[2].type == OP_MEM && in->op[2].segment) return 0;
         if (!vread(off, in, &in->op[0], &a) || !vread(off, in, &in->op[1], &b)) return 0;
-        emit("{ const BbVec v = %s, mk = %s; uint8_t *dst = (uint8_t *)(uintptr_t)r[RDI]; %s"
+        /* Keep dst volatile so -O2 cannot hoist/vectorize into unconditional accesses on unmasked bytes. */
+        emit("{ const BbVec v = %s, mk = %s; volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)r[RDI]; %s"
              "for (int i = 0; i < 16; ++i) if (mk.b[i] & 0x80) dst[i] = v.b[i]; }\n",
              a.s, b.s, func_ordered ? "bb_fence_store(); " : "");
         return 1;
