@@ -585,6 +585,55 @@ static void test_epilogue_indirect_tail(void) {
     assert(tso_is_epilogue_indirect_tail_at(t7, 4, 3, NULL, 0) == 0);
 }
 
+static void test_frameless_pop_rbp(void) {
+    /* Frameless (-fomit-frame-pointer) function saving RBP as an ordinary callee-saved GPR. */
+    TsoInsn fn[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(PUSH), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x188, 4)),
+        mk_in(0x0c, M(MOV), 2, mk_mem(RSP, 0x20, 8), mk_reg(RAX, 8)),
+        mk_in(0x10, M(MOV), 2, mk_reg(RBP, 8), mk_imm(0x106, 4)),
+        mk_in(0x14, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x188, 4)),
+        mk_in(0x18, M(POP), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x1c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x20, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo s = analyze_stack_frame(fn, 9, NULL, 0, NULL, 0, 0, 0x00, 0x24);
+    assert(s.stack_private == 1);
+    assert(s.fp_valid == 0);
+    assert(s.frame_depth == 0x198);
+    assert(s.callee_save_private == 1 && s.callee_save_fp == 0 && s.callee_saved_bytes == 16);
+    BbOp rsp_20 = mk_mem(RSP, 0x20, 8);
+    BbOp rbp_m8 = mk_mem(RBP, -8, 8);
+    assert(tso_op_is_priv_stack(s, &rsp_20) == 1);
+    assert(tso_op_is_priv_stack(s, &rbp_m8) == 0);
+    assert(tso_is_callee_save_insn(s, fn, 9, 0, NULL, 0, NULL, 0, 0x00, 0x24) == 1);
+    assert(tso_is_callee_save_insn(s, fn, 9, 6, NULL, 0, NULL, 0, 0x00, 0x24) == 1);
+    assert(tso_is_callee_save_insn(s, fn, 9, 7, NULL, 0, NULL, 0, 0x00, 0x24) == 1);
+
+    /* Negative: frameless pop rbp; jmp rax must NOT be accepted as an epilogue tail (allow_rbp_ops=0). */
+    TsoInsn bad_tail[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x08, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x10, M(JMP), 1, mk_reg(RAX, 8), none_op()),
+    };
+    assert(tso_is_epilogue_tail(bad_tail, 5, 2, NULL, 0, NULL, 0, 0x00, 0x14, 0) == 0);
+    assert(analyze_stack_frame(bad_tail, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).frame_depth == 0);
+
+    /* Positive: frameless pop rbp followed by an out-of-function jmp imm tail call. */
+    TsoInsn jmp_tail[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x08, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x0c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x10, M(JMP), 1, mk_imm(0x2000, 8), none_op()),
+    };
+    assert(tso_is_epilogue_tail(jmp_tail, 5, 2, NULL, 0, NULL, 0, 0x00, 0x14, 0) == 1);
+    assert(analyze_stack_frame(jmp_tail, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).frame_depth == 0x48);
+}
+
 int main(void) {
     test_pure_fp_and_bounds();
     test_lea_and_rsp_escapes();
@@ -594,6 +643,7 @@ int main(void) {
     test_edge_cases();
     test_callee_save_private();
     test_epilogue_indirect_tail();
+    test_frameless_pop_rbp();
     puts("test_tso_stack: PASS");
     return 0;
 }

@@ -153,10 +153,7 @@ static inline int tso_is_epilogue_tail(const TsoInsn *list, size_t count, size_t
         if (m == M(POP) && in->count >= 1 && tso_is_gpr64(&in->op[0])) {
             const int r = in->op[0].reg;
             if (r == RSP) return 0;
-            if (r == RBP) {
-                if (!allow_rbp_ops) return 0;
-                saw_rbp_restore = 1;
-            }
+            if (r == RBP && allow_rbp_ops) saw_rbp_restore = 1;
             popped_regs |= 1u << r;
             continue;
         }

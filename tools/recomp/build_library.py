@@ -35,7 +35,7 @@ import pathlib
 import platform
 
 # Bump when codegen semantics change in a checkout without a new git commit.
-CODEGEN_SALT = 'v24-a1-vec'
+CODEGEN_SALT = 'v25-tso-fix-ro-coal'
 import re
 import shutil
 import subprocess
