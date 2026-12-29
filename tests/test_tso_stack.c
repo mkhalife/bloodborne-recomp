@@ -634,6 +634,261 @@ static void test_frameless_pop_rbp(void) {
     assert(analyze_stack_frame(jmp_tail, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).frame_depth == 0x48);
 }
 
+static void test_avx_aligned_prologue_and_lea_epilogue(void) {
+    /* 1. Real Bloodborne shape: push rbp; mov rbp, rsp; 2 callee-saved pushes (16B);
+     *    and rsp, -32; sub rsp, 0xc0; ...; lea rsp, [rbp - 0x10]; pop r14; pop r15; pop rbp; ret. */
+    TsoInsn avx[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(PUSH), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x0c, M(PUSH), 1, mk_reg(R14, 8), none_op()),
+        mk_in(0x10, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1)),
+        mk_in(0x14, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0xc0, 4)),
+        mk_in(0x18, M(MOV), 2, mk_mem(RSP, 0x20, 8), mk_reg(RAX, 8)),
+        mk_in(0x1c, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, -0x10)),
+        mk_in(0x20, M(POP), 1, mk_reg(R14, 8), none_op()),
+        mk_in(0x24, M(POP), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x28, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x2c, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo s = analyze_stack_frame(avx, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30);
+    assert(s.stack_private == 1 && s.fp_valid == 1 && s.frame_depth == 0xc0);
+    assert(s.callee_save_private == 1 && s.callee_save_fp == 1 && s.callee_saved_bytes == 16);
+    BbOp rsp_0 = mk_mem(RSP, 0, 8);
+    BbOp rsp_b8 = mk_mem(RSP, 0xb8, 8);
+    BbOp rsp_c0 = mk_mem(RSP, 0xc0, 8);
+    BbOp rsp_straddle = mk_mem(RSP, 0xbc, 8);
+    BbOp rbp_m8 = mk_mem(RBP, -8, 8);
+    assert(tso_op_is_priv_stack(s, &rsp_0) == 1);
+    assert(tso_op_is_priv_stack(s, &rsp_b8) == 1);
+    assert(tso_op_is_priv_stack(s, &rsp_c0) == 0);
+    assert(tso_op_is_priv_stack(s, &rsp_straddle) == 0);
+    assert(tso_op_is_priv_stack(s, &rbp_m8) == 1);
+
+    /* 2. Boundary alignment masks: -16, -64, -4096 accepted with SUB. */
+    const int64_t good_masks[] = { -16, -64, -4096 };
+    for (size_t i = 0; i < 3; ++i) {
+        avx[4] = mk_in(0x10, M(AND), 2, mk_reg(RSP, 8), mk_imm(good_masks[i], 4));
+        TsoStackInfo sg = analyze_stack_frame(avx, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30);
+        assert(sg.stack_private == 1 && sg.fp_valid == 1 && sg.frame_depth == 0xc0);
+    }
+    avx[4] = mk_in(0x10, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1));
+
+    /* 3. NOP between AND and SUB is allowed. */
+    TsoInsn avx_nop[] = {
+        avx[0], avx[1], avx[2], avx[3], avx[4],
+        mk_in(0x14, M(NOP), 0, none_op(), none_op()),
+        mk_in(0x18, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x1c, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, -0x10)),
+        mk_in(0x20, M(POP), 1, mk_reg(R14, 8), none_op()),
+        mk_in(0x24, M(POP), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x28, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x2c, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sn = analyze_stack_frame(avx_nop, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30);
+    assert(sn.stack_private == 1 && sn.fp_valid == 1 && sn.frame_depth == 0x40);
+
+    /* 4. AND rsp, -16 without SUB => frame_depth == 0, [rbp-d] still relaxed. */
+    TsoInsn no_sub[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(AND), 2, mk_reg(RSP, 8), mk_imm(-16, 1)),
+        mk_in(0x0c, M(MOV), 2, mk_mem(RBP, -8, 8), mk_reg(RAX, 8)),
+        mk_in(0x10, M(MOV), 2, mk_reg(RSP, 8), mk_reg(RBP, 8)),
+        mk_in(0x14, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x18, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sns = analyze_stack_frame(no_sub, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c);
+    assert(sns.stack_private == 1 && sns.fp_valid == 1 && sns.frame_depth == 0);
+    assert(tso_op_is_priv_stack(sns, &rbp_m8) == 1);
+    assert(tso_op_is_priv_stack(sns, &rsp_0) == 0);
+
+    /* 5. Frameless AND rsp, -32 + SUB => frame_depth == 0. */
+    TsoInsn frameless_and[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x04, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x0c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x10, M(POP), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(frameless_and, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18).frame_depth == 0);
+
+    /* 6. Non-pow2 and out-of-range masks => frame_depth == 0. */
+    const int64_t bad_masks[] = { -24, -48, -96, -8, -1, 0, 32, -8192 };
+    for (size_t i = 0; i < sizeof(bad_masks) / sizeof(bad_masks[0]); ++i) {
+        avx[4] = mk_in(0x10, M(AND), 2, mk_reg(RSP, 8), mk_imm(bad_masks[i], 4));
+        assert(analyze_stack_frame(avx, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30).frame_depth == 0);
+    }
+    avx[4] = mk_in(0x10, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1));
+
+    /* 7. AND after SUB => frame_depth == 0. */
+    TsoInsn and_after_sub[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x0c, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1)),
+        mk_in(0x10, M(LEAVE), 0, none_op(), none_op()),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(and_after_sub, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18).frame_depth == 0);
+
+    /* 8. Second AND before SUB and after SUB => frame_depth == 0. */
+    TsoInsn two_and_pre[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1)),
+        mk_in(0x0c, M(AND), 2, mk_reg(RSP, 8), mk_imm(-64, 1)),
+        mk_in(0x10, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x14, M(LEAVE), 0, none_op(), none_op()),
+        mk_in(0x18, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(two_and_pre, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c).frame_depth == 0);
+
+    TsoInsn two_and_post[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1)),
+        mk_in(0x0c, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x10, M(AND), 2, mk_reg(RSP, 8), mk_imm(-64, 1)),
+        mk_in(0x14, M(LEAVE), 0, none_op(), none_op()),
+        mk_in(0x18, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(two_and_post, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c).frame_depth == 0);
+
+    /* 9. PUSH after AND before SUB => frame_depth == 0. */
+    TsoInsn push_after_and[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1)),
+        mk_in(0x0c, M(PUSH), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x10, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x14, M(LEAVE), 0, none_op(), none_op()),
+        mk_in(0x18, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(push_after_and, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c).frame_depth == 0);
+
+    /* 10. Branch target inside prologue (on AND or on SUB after AND) => stops with frame_depth == 0. */
+    uint64_t tgt_and[] = { 0x10 };
+    uint64_t tgt_sub[] = { 0x14 };
+    assert(analyze_stack_frame(avx, 12, tgt_and, 1, NULL, 0, 0, 0x00, 0x30).frame_depth == 0);
+    assert(analyze_stack_frame(avx, 12, tgt_sub, 1, NULL, 0, 0, 0x00, 0x30).frame_depth == 0);
+
+    /* 11. lea rsp, [rbp - wrong_disp], indexed, segment, or outside epilogue tail => rejected. */
+    const int64_t bad_lea_disps[] = { -0x18, -0x08, 0, 0x10 };
+    for (size_t i = 0; i < 4; ++i) {
+        avx[7] = mk_in(0x1c, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, bad_lea_disps[i]));
+        TsoStackInfo sb = analyze_stack_frame(avx, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30);
+        assert(sb.stack_private == 0 && sb.callee_save_private == 0);
+    }
+    BbOp idx_lea = mk_agen(RBP, -0x10);
+    idx_lea.index = RAX;
+    idx_lea.scale = 1;
+    avx[7] = mk_in(0x1c, M(LEA), 2, mk_reg(RSP, 8), idx_lea);
+    assert(analyze_stack_frame(avx, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30).stack_private == 0);
+
+    BbOp seg_lea = mk_agen(RBP, -0x10);
+    seg_lea.segment = 1;
+    avx[7] = mk_in(0x1c, M(LEA), 2, mk_reg(RSP, 8), seg_lea);
+    assert(analyze_stack_frame(avx, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30).stack_private == 0);
+
+    /* lea rsp, [rbp - 0x10] outside epilogue tail (followed by memory write) => rejected. */
+    avx[7] = mk_in(0x1c, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, -0x10));
+    TsoInsn lea_mid[] = {
+        avx[0], avx[1], avx[2], avx[3], avx[4], avx[5],
+        mk_in(0x18, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, -0x10)),
+        mk_in(0x1c, M(MOV), 2, mk_mem(RSP, 0, 8), mk_reg(RAX, 8)),
+        avx[8], avx[9], avx[10], avx[11],
+    };
+    assert(analyze_stack_frame(lea_mid, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30).stack_private == 0);
+
+    /* lea rsp, [rbp - 0x10] in live patch => rejected. */
+    avx[6] = mk_in(0x18, M(NOP), 0, none_op(), none_op());
+    TsoInsn pin_lea[] = { mk_in(0x18, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, -0x10)) };
+    TsoPatchSpan ps_lea = { pin_lea, 1, 6 };
+    TsoStackInfo sp_lea = analyze_stack_frame(avx, 12, NULL, 0, &ps_lea, 1, 0, 0x00, 0x30);
+    assert(sp_lea.stack_private == 0 && sp_lea.callee_save_private == 0);
+    avx[6] = mk_in(0x18, M(MOV), 2, mk_mem(RSP, 0x20, 8), mk_reg(RAX, 8));
+
+    /* lea rsp, [rbp - 0x10] after pop rbp => rejected. */
+    TsoInsn lea_after_pop[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, 0)),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(lea_after_pop, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).stack_private == 0);
+
+    /* 12. lea rsp, [rbp - 0x10] + pop r14; pop r15; pop rbp; jmp rax => accepted. */
+    TsoInsn avx_ind_tail[] = {
+        avx[0], avx[1], avx[2], avx[3], avx[4], avx[5], avx[6], avx[7], avx[8], avx[9], avx[10],
+        mk_in(0x2c, M(JMP), 1, mk_reg(RAX, 8), none_op()),
+    };
+    TsoStackInfo sit = analyze_stack_frame(avx_ind_tail, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30);
+    assert(sit.stack_private == 1 && sit.fp_valid == 1 && sit.frame_depth == 0xc0);
+
+    /* 13. lea rsp, [rbp + 0] with 0 callee-saved pushes => accepted. */
+    TsoInsn avx_zero_cs[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1)),
+        mk_in(0x0c, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x10, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, 0)),
+        mk_in(0x14, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x18, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo szcs = analyze_stack_frame(avx_zero_cs, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c);
+    assert(szcs.stack_private == 1 && szcs.fp_valid == 1 && szcs.frame_depth == 0x40);
+
+    /* 14. AVX-aligned function with escaping LEA [rbp - 0x40] still gets callee_save_private! */
+    TsoInsn avx_cs[] = {
+        avx[0], avx[1], avx[2], avx[3], avx[4], avx[5],
+        mk_in(0x18, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x40)),
+        avx[7], avx[8], avx[9], avx[10], avx[11],
+    };
+    TsoStackInfo scs = analyze_stack_frame(avx_cs, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30);
+    assert(scs.stack_private == 0 && scs.callee_save_private == 1 && scs.callee_saved_bytes == 16);
+    assert(tso_is_callee_save_insn(scs, avx_cs, 12, 0, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
+    assert(tso_is_callee_save_insn(scs, avx_cs, 12, 2, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
+    assert(tso_is_callee_save_insn(scs, avx_cs, 12, 8, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
+    assert(tso_is_callee_save_insn(scs, avx_cs, 12, 9, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
+    assert(tso_is_callee_save_insn(scs, avx_cs, 12, 10, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
+    assert(tso_is_callee_save_insn(scs, avx_cs, 12, 7, NULL, 0, NULL, 0, 0x00, 0x30) == 0); /* lea rsp */
+
+    /* 15. Negative: branch-target NOP after pop rbp must NOT re-enable lea rsp / mov rsp, rbp. */
+    uint64_t nop_tgt[] = {0x0c};
+    TsoInsn nop_lea[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x0c, M(NOP), 0, none_op(), none_op()),
+        mk_in(0x10, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, 0)),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(nop_lea, 6, nop_tgt, 1, NULL, 0, 0, 0x00, 0x18).stack_private == 0);
+
+    TsoInsn nop_mov[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x0c, M(NOP), 0, none_op(), none_op()),
+        mk_in(0x10, M(MOV), 2, mk_reg(RSP, 8), mk_reg(RBP, 8)),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(nop_mov, 6, nop_tgt, 1, NULL, 0, 0, 0x00, 0x18).stack_private == 0);
+
+    /* 16. Negative: pop rbp; leave; ret must NOT be accepted. */
+    TsoInsn pop_leave[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x0c, M(LEAVE), 0, none_op(), none_op()),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(pop_leave, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).stack_private == 0);
+}
+
 int main(void) {
     test_pure_fp_and_bounds();
     test_lea_and_rsp_escapes();
@@ -644,6 +899,7 @@ int main(void) {
     test_callee_save_private();
     test_epilogue_indirect_tail();
     test_frameless_pop_rbp();
+    test_avx_aligned_prologue_and_lea_epilogue();
     puts("test_tso_stack: PASS");
     return 0;
 }

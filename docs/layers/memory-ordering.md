@@ -17,8 +17,10 @@ Two opt-in modes relax accesses assumed not to race across threads:
 - `BB_RECOMP_TSO=stack` runs a conservative per-function escape and frame-depth analysis
   (`tools/recomp/tso_stack.h`, tested by `tests/test_tso_stack.c`) and emits plain loads/stores for:
   1. **Private stack-frame accesses** (fixed `RSP` depth, valid `RBP` frame pointer without
-     escape, excluding `setjmp` callers, prologue `PUSH [rsp+N]`, non-8-byte frame ops, `PUSHF*`/
-     `POPF*`, non-contiguous decodes, and live patches inside epilogue tails).
+     escape, including single power-of-2 AVX-aligned `AND rsp, -ALIGN` prologues in `fp_valid`
+     functions paired with matching `lea rsp, [rbp - callee_saved_bytes]` epilogues when RBP has
+     not been restored, excluding `setjmp` callers, prologue `PUSH [rsp+N]`, non-8-byte frame ops,
+     `PUSHF*`/`POPF*`, non-contiguous decodes, and live patches inside epilogue tails).
   2. **Callee-saved register spills** (`callee_save_private`: prologue `PUSH` / epilogue `POP` or
      `LEAVE` when `RSP` never escapes, no `LEA` targets `[rbp - callee_saved_bytes .. rbp)`, and
      epilogue `POP` count matches prologue pushes), even when body `LEA [rbp - d]` prevents full
@@ -38,13 +40,12 @@ cached objects from different modes are never mixed.
 ## Where it stands
 
 28% (opt-in via `BB_RECOMP_TSO=stack`; `strict` stays the default until a long phone play session
-passes): across all 181,570 functions, 145,042 pass `stack_private`, 29,227 pass
-`callee_save_only`, 54,869 pass `fp_valid`, and 23 `ro_got` slots are detected generically from
-`PT_DYNAMIC`/`DT_SCE_RELA` (plus 5,220 epilogue indirect tail-calls recovered, leaving 3,920
-indirect jumps). `stack` newly relaxes 1,409,233 of 4,954,560 accesses (28.44%: `stack` 531,508 at
-10.73%, `cs` 305,775 at 6.17%, `ret` 519,967 at 10.49%, `ro_got` 51,983 at 1.05%); together with
-the 67,007 (1.35%) `.rodata` loads already plain in `strict`, 1,476,240 accesses (29.80%) are
-plain (`func` 0, `live` 0).
+passes): across all 181,570 functions, 145,068 pass `stack_private` (+26 from AVX-aligned
+prologues and `lea rsp` epilogues), 29,227 pass `callee_save_only`, 54,895 pass `fp_valid` (+26),
+and 23 `ro_got` slots are detected generically from `PT_DYNAMIC`/`DT_SCE_RELA` (plus 5,220
+epilogue indirect tail-calls recovered, leaving 3,920 indirect jumps). AVX-aligned prologue and
+`lea rsp` epilogue support adds +1,123 plain accesses over the prior `stack` baseline (1,494,787
+→ 1,495,910 of 4,954,584 total, 30.19%, including `.rodata` and `ro_got`; `func` 0, `live` 0).
 
 - **iOS ARM64 codegen** (`arm64-apple-ios18.0 -march=armv8.4-a -O2`, 10 of 357 files, static
   counts; iPhone CPU time not measured yet): vs `strict`, `ldapr*` 89,064 → 66,589 (-25.2%),

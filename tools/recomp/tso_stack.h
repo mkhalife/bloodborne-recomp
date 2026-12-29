@@ -124,14 +124,27 @@ static inline int tso_is_epilogue_indirect_tail_at(const TsoInsn *list, size_t c
     return 0;
 }
 
+/* True iff `in` is `lea rsp, [rbp - callee_saved_bytes]` (no index, no segment, 64-bit). */
+static inline int tso_is_lea_rsp_rbp_cs(const BbInsn *in, uint64_t callee_saved_bytes) {
+    return !in->lock && in->mnemonic == M(LEA) && in->count == 2 &&
+           tso_is_reg(&in->op[0], RSP) && in->op[0].size == 8 &&
+           in->op[1].type == OP_AGEN && in->op[1].base == RBP &&
+           in->op[1].index == 0xff && !in->op[1].segment &&
+           callee_saved_bytes <= 0x1000000u &&
+           in->op[1].disp == -(int64_t)callee_saved_bytes;
+}
+
 /* True iff list[start..] is a clean epilogue tail ending in RET, an out-of-function JMP, or a
  * complete-restore indirect tail-call (`pop rbp; jmp reg` / `leave; jmp reg`) without touching
- * [rsp+...] or [rbp+...] memory operands or hitting a live patch site. */
-static inline int tso_is_epilogue_tail(const TsoInsn *list, size_t count, size_t start,
-                                       const TsoPatchSpan *patches, size_t patch_count,
-                                       const uint64_t *targets, size_t target_count,
-                                       uint64_t fn_start, uint64_t fn_end, int allow_rbp_ops) {
+ * [rsp+...] or [rbp+...] memory operands or hitting a live patch site. When allow_rbp_ops is set,
+ * `lea rsp, [rbp - callee_saved_bytes]` is also accepted before RBP is restored. */
+static inline int tso_is_epilogue_tail_cs(const TsoInsn *list, size_t count, size_t start,
+                                          const TsoPatchSpan *patches, size_t patch_count,
+                                          const uint64_t *targets, size_t target_count,
+                                          uint64_t fn_start, uint64_t fn_end, int allow_rbp_ops,
+                                          uint64_t callee_saved_bytes) {
     int saw_rbp_restore = 0;
+    int rbp_dead = 0;
     uint32_t popped_regs = 0;
     for (size_t j = start; j < count; ++j) {
         if (j > start && list[j - 1].off + list[j - 1].in.length != list[j].off) return 0;
@@ -153,7 +166,7 @@ static inline int tso_is_epilogue_tail(const TsoInsn *list, size_t count, size_t
         if (m == M(POP) && in->count >= 1 && tso_is_gpr64(&in->op[0])) {
             const int r = in->op[0].reg;
             if (r == RSP) return 0;
-            if (r == RBP && allow_rbp_ops) saw_rbp_restore = 1;
+            if (r == RBP && allow_rbp_ops) { saw_rbp_restore = 1; rbp_dead = 1; }
             popped_regs |= 1u << r;
             continue;
         }
@@ -162,18 +175,31 @@ static inline int tso_is_epilogue_tail(const TsoInsn *list, size_t count, size_t
             if (in->op[1].disp < 0) return 0;
             continue;
         }
-        if (allow_rbp_ops && m == M(MOV) && in->count >= 2 && tso_is_reg(&in->op[0], RSP) &&
-            tso_is_reg(&in->op[1], RBP) && in->op[0].size == 8 && in->op[1].size == 8) {
+        if (allow_rbp_ops && !rbp_dead && m == M(MOV) && in->count >= 2 &&
+            tso_is_reg(&in->op[0], RSP) && tso_is_reg(&in->op[1], RBP) &&
+            in->op[0].size == 8 && in->op[1].size == 8) {
             continue;
         }
-        if (allow_rbp_ops && m == M(LEAVE)) {
+        if (allow_rbp_ops && !rbp_dead && tso_is_lea_rsp_rbp_cs(in, callee_saved_bytes)) {
+            continue;
+        }
+        if (allow_rbp_ops && !rbp_dead && m == M(LEAVE)) {
             saw_rbp_restore = 1;
+            rbp_dead = 1;
             popped_regs |= 1u << RBP;
             continue;
         }
         return 0;
     }
     return 0;
+}
+
+static inline int tso_is_epilogue_tail(const TsoInsn *list, size_t count, size_t start,
+                                       const TsoPatchSpan *patches, size_t patch_count,
+                                       const uint64_t *targets, size_t target_count,
+                                       uint64_t fn_start, uint64_t fn_end, int allow_rbp_ops) {
+    return tso_is_epilogue_tail_cs(list, count, start, patches, patch_count, targets, target_count,
+                                   fn_start, fn_end, allow_rbp_ops, 0);
 }
 
 /* Checks a single instruction for stack-pointer escapes, invalidating RSP/RBP privacy rules.
@@ -189,6 +215,11 @@ static inline int tso_check_insn_escape(const BbInsn *in, int is_prologue_push_r
                                         int *out_modifies_rsp, int *out_cs_ok) {
     const int m = in->mnemonic;
     if (tso_is_dangerous_insn(in)) { *out_cs_ok = 0; return 0; }
+    if (fp_candidate && !is_patch && in_epilogue_tail &&
+        tso_is_lea_rsp_rbp_cs(in, callee_saved_bytes)) {
+        *out_modifies_rsp = 1;
+        return 1;
+    }
     if (m == M(PUSHF) || m == M(PUSHFD) || m == M(PUSHFQ) ||
         m == M(POPF) || m == M(POPFD) || m == M(POPFQ)) {
         *out_modifies_rsp = 1;
@@ -315,6 +346,7 @@ static inline TsoStackInfo analyze_stack_frame(const TsoInsn *list, size_t count
     uint64_t pro_depth = 0;
     int pro_ok = !computed_jump;
     if (pro_ok) {
+        int saw_and_align = 0;
         for (size_t i = 0; i < count; ++i) {
             if (i > 0 && list[i - 1].off + list[i - 1].in.length != list[i].off) break;
             if (i > 0 && tso_has_target(targets, target_count, list[i].off)) break;
@@ -322,7 +354,7 @@ static inline TsoStackInfo analyze_stack_frame(const TsoInsn *list, size_t count
             const BbInsn *in = &list[i].in;
             const int m = in->mnemonic;
             if (m == M(NOP)) { pro_end = i + 1; continue; }
-            if (m == M(PUSH) && in->count >= 1 && in->op[0].size != 2 &&
+            if (!saw_and_align && m == M(PUSH) && in->count >= 1 && in->op[0].size != 2 &&
                 !tso_is_mem_base_or_index(&in->op[0], RSP)) {
                 pro_depth += 8;
                 pro_end = i + 1;
@@ -331,6 +363,19 @@ static inline TsoStackInfo analyze_stack_frame(const TsoInsn *list, size_t count
             if (fp_candidate && i == 1 && m == M(MOV) && in->count >= 2 &&
                 tso_is_reg(&in->op[0], RBP) && tso_is_reg(&in->op[1], RSP) &&
                 in->op[0].size == 8 && in->op[1].size == 8) {
+                pro_end = i + 1;
+                continue;
+            }
+            /* AVX/SIMD-aligned FP prologue: `and rsp, -ALIGN` (single time, before SUB rsp).
+             * Reset pro_depth so alignment padding [0, ALIGN-1] is never claimed; only a
+             * subsequent `sub rsp, imm` sets frame_depth strictly below rsp_after_and. */
+            if (fp_candidate && !saw_and_align && m == M(AND) && in->count >= 2 &&
+                tso_is_reg(&in->op[0], RSP) && in->op[0].size == 8 &&
+                in->op[1].type == OP_IMM && in->op[1].disp <= -16 &&
+                in->op[1].disp >= -4096 &&
+                ((uint64_t)(-in->op[1].disp) & ((uint64_t)(-in->op[1].disp) - 1)) == 0) {
+                saw_and_align = 1;
+                pro_depth = 0;
                 pro_end = i + 1;
                 continue;
             }
@@ -352,9 +397,9 @@ static inline TsoStackInfo analyze_stack_frame(const TsoInsn *list, size_t count
         const int is_pro_push = fp_candidate && i == 0;
         const int is_pro_mov = fp_candidate && i == 1;
         const int in_pro_push = i < pro_push_end;
-        const int in_tail = tso_is_epilogue_tail(list, count, i, patches, patch_count,
-                                                 targets, target_count, fn_start, fn_end,
-                                                 fp_candidate);
+        const int in_tail = tso_is_epilogue_tail_cs(list, count, i, patches, patch_count,
+                                                    targets, target_count, fn_start, fn_end,
+                                                    fp_candidate, callee_saved_bytes);
         int modifies_rsp = 0;
         if (!tso_check_insn_escape(&list[i].in, is_pro_push, is_pro_mov, fp_candidate, in_tail,
                                    0, in_pro_push, callee_saved_bytes, &modifies_rsp, &cs_ok)) {
@@ -401,13 +446,13 @@ static inline int tso_is_callee_save_insn(TsoStackInfo info, const TsoInsn *list
         tso_is_gpr64(&in->op[0]) && in->op[0].reg != RSP)
         return 1;
     if (in->mnemonic == M(LEAVE) && info.callee_save_fp &&
-        tso_is_epilogue_tail(list, count, idx, patches, patch_count, targets, target_count,
-                             fn_start, fn_end, info.callee_save_fp))
+        tso_is_epilogue_tail_cs(list, count, idx, patches, patch_count, targets, target_count,
+                                fn_start, fn_end, info.callee_save_fp, info.callee_saved_bytes))
         return 1;
     if (in->mnemonic == M(POP) && in->count >= 1 && tso_is_gpr64(&in->op[0]) &&
         in->op[0].reg != RSP &&
-        tso_is_epilogue_tail(list, count, idx, patches, patch_count, targets, target_count,
-                             fn_start, fn_end, info.callee_save_fp)) {
+        tso_is_epilogue_tail_cs(list, count, idx, patches, patch_count, targets, target_count,
+                                fn_start, fn_end, info.callee_save_fp, info.callee_saved_bytes)) {
         if (info.callee_save_fp && in->op[0].reg == RBP) return 1;
         /* Count the contiguous POP run (no intervening ADD rsp / MOV rsp,rbp / patches) to verify
          * it matches the prologue callee-save push count so escaped locals popped before `pop rbp`
