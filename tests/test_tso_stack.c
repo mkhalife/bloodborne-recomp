@@ -96,19 +96,21 @@ static void test_lea_and_rsp_escapes(void) {
         mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
         mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
         mk_in(0x08, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x40)),
-        mk_in(0x0c, M(POP), 1, mk_reg(RBP, 8), none_op()),
-        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+        mk_in(0x0c, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x10, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
     };
-    TsoStackInfo s1 = analyze_stack_frame(lea_rbp, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14);
+    TsoStackInfo s1 = analyze_stack_frame(lea_rbp, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18);
     assert(s1.stack_private == 0);
 
     TsoInsn mov_rsp[] = {
         mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
         mk_in(0x04, M(MOV), 2, mk_reg(RDI, 8), mk_reg(RSP, 8)),
-        mk_in(0x08, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
-        mk_in(0x0c, M(RET), 0, none_op(), none_op()),
+        mk_in(0x08, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x0c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
     };
-    TsoStackInfo s2 = analyze_stack_frame(mov_rsp, 4, NULL, 0, NULL, 0, 0, 0x00, 0x10);
+    TsoStackInfo s2 = analyze_stack_frame(mov_rsp, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14);
     assert(s2.stack_private == 0);
 
     TsoInsn push_rsp[] = {
@@ -135,10 +137,13 @@ static void test_fixed_rsp_depth_and_straddle(void) {
     BbOp straddle = mk_mem(RSP, 0x2c, 8);
     BbOp above = mk_mem(RSP, 0x38, 8);
     BbOp neg = mk_mem(RSP, -8, 8);
+    BbOp neg_oob = mk_mem(RSP, -132, 4);
     assert(tso_op_is_priv_stack(s, &ok) == 1);
     assert(tso_op_is_priv_stack(s, &straddle) == 0);
     assert(tso_op_is_priv_stack(s, &above) == 0);
-    assert(tso_op_is_priv_stack(s, &neg) == 0);
+    assert(s.is_leaf == 1);
+    assert(tso_op_is_priv_stack(s, &neg) == 1);
+    assert(tso_op_is_priv_stack(s, &neg_oob) == 0);
 }
 
 static void test_mid_body_push_pop(void) {
@@ -387,7 +392,7 @@ static void test_edge_cases(void) {
 }
 
 static void test_callee_save_private(void) {
-    /* 1. Safe LEA [rbp - 0x40] strictly below 16B saved regs (r15, r14): accepted for callee_save_private. */
+    /* 1. Safe LEA [rbp - 0x40] strictly below 16B saved regs (r15, r14) passed to CALL: accepted for callee_save_private. */
     TsoInsn safe[] = {
         mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
         mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
@@ -395,33 +400,34 @@ static void test_callee_save_private(void) {
         mk_in(0x0c, M(PUSH), 1, mk_reg(R14, 8), none_op()),
         mk_in(0x10, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
         mk_in(0x14, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x40)),
-        mk_in(0x18, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
-        mk_in(0x1c, M(POP), 1, mk_reg(R14, 8), none_op()),
-        mk_in(0x20, M(POP), 1, mk_reg(R15, 8), none_op()),
-        mk_in(0x24, M(POP), 1, mk_reg(RBP, 8), none_op()),
-        mk_in(0x28, M(RET), 0, none_op(), none_op()),
+        mk_in(0x18, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x1c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x20, M(POP), 1, mk_reg(R14, 8), none_op()),
+        mk_in(0x24, M(POP), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x28, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x2c, M(RET), 0, none_op(), none_op()),
     };
-    TsoStackInfo s = analyze_stack_frame(safe, 11, NULL, 0, NULL, 0, 0, 0x00, 0x2c);
+    TsoStackInfo s = analyze_stack_frame(safe, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30);
     assert(s.stack_private == 0);
     assert(s.callee_save_private == 1);
     assert(s.callee_save_fp == 1);
     assert(s.pro_push_end == 4);
     assert(s.callee_saved_bytes == 16);
-    assert(tso_is_callee_save_insn(s, safe, 11, 0, NULL, 0, NULL, 0, 0x00, 0x2c) == 1);
-    assert(tso_is_callee_save_insn(s, safe, 11, 2, NULL, 0, NULL, 0, 0x00, 0x2c) == 1);
-    assert(tso_is_callee_save_insn(s, safe, 11, 3, NULL, 0, NULL, 0, 0x00, 0x2c) == 1);
-    assert(tso_is_callee_save_insn(s, safe, 11, 7, NULL, 0, NULL, 0, 0x00, 0x2c) == 1);
-    assert(tso_is_callee_save_insn(s, safe, 11, 8, NULL, 0, NULL, 0, 0x00, 0x2c) == 1);
-    assert(tso_is_callee_save_insn(s, safe, 11, 9, NULL, 0, NULL, 0, 0x00, 0x2c) == 1);
+    assert(tso_is_callee_save_insn(s, safe, 12, 0, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
+    assert(tso_is_callee_save_insn(s, safe, 12, 2, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
+    assert(tso_is_callee_save_insn(s, safe, 12, 3, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
+    assert(tso_is_callee_save_insn(s, safe, 12, 8, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
+    assert(tso_is_callee_save_insn(s, safe, 12, 9, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
+    assert(tso_is_callee_save_insn(s, safe, 12, 10, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
     /* Non-push/pop instructions return 0. */
-    assert(tso_is_callee_save_insn(s, safe, 11, 1, NULL, 0, NULL, 0, 0x00, 0x2c) == 0);
-    assert(tso_is_callee_save_insn(s, safe, 11, 5, NULL, 0, NULL, 0, 0x00, 0x2c) == 0);
+    assert(tso_is_callee_save_insn(s, safe, 12, 1, NULL, 0, NULL, 0, 0x00, 0x30) == 0);
+    assert(tso_is_callee_save_insn(s, safe, 12, 5, NULL, 0, NULL, 0, 0x00, 0x30) == 0);
 
     /* 2. LEA into saved-reg slot [rbp - 0x10] (exact boundary), [rbp - 8], [rbp + 0], [rbp + 16]: rejected. */
     const int64_t bad_disps[] = { -0x10, -0x08, 0, 0x10 };
     for (size_t i = 0; i < 4; ++i) {
         safe[5] = mk_in(0x14, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, bad_disps[i]));
-        TsoStackInfo sb = analyze_stack_frame(safe, 11, NULL, 0, NULL, 0, 0, 0x00, 0x2c);
+        TsoStackInfo sb = analyze_stack_frame(safe, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30);
         assert(sb.stack_private == 0 && sb.callee_save_private == 0);
     }
 
@@ -430,7 +436,7 @@ static void test_callee_save_private(void) {
     idx_agen.index = RAX;
     idx_agen.scale = 1;
     safe[5] = mk_in(0x14, M(LEA), 2, mk_reg(RDI, 8), idx_agen);
-    assert(analyze_stack_frame(safe, 11, NULL, 0, NULL, 0, 0, 0x00, 0x2c).callee_save_private == 0);
+    assert(analyze_stack_frame(safe, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30).callee_save_private == 0);
 
     /* 4. RSP escape: rejected. */
     TsoInsn rsp_esc[] = {
@@ -475,10 +481,10 @@ static void test_callee_save_private(void) {
     safe[5] = mk_in(0x14, M(NOP), 0, none_op(), none_op());
     TsoInsn bad_pin[] = { mk_in(0x14, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x08)) };
     TsoPatchSpan bps = { bad_pin, 1, 5 };
-    assert(analyze_stack_frame(safe, 11, NULL, 0, &bps, 1, 0, 0x00, 0x2c).callee_save_private == 0);
+    assert(analyze_stack_frame(safe, 12, NULL, 0, &bps, 1, 0, 0x00, 0x30).callee_save_private == 0);
     TsoInsn ok_pin[] = { mk_in(0x14, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x40)) };
     TsoPatchSpan ops = { ok_pin, 1, 5 };
-    TsoStackInfo sop = analyze_stack_frame(safe, 11, NULL, 0, &ops, 1, 0, 0x00, 0x2c);
+    TsoStackInfo sop = analyze_stack_frame(safe, 12, NULL, 0, &ops, 1, 0, 0x00, 0x30);
     assert(sop.stack_private == 0 && sop.callee_save_private == 1);
 
     /* 8. Soundness: epilogue pops exceeding prologue callee-save pushes must NOT relax escaped locals. */
@@ -841,20 +847,25 @@ static void test_avx_aligned_prologue_and_lea_epilogue(void) {
     TsoStackInfo szcs = analyze_stack_frame(avx_zero_cs, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c);
     assert(szcs.stack_private == 1 && szcs.fp_valid == 1 && szcs.frame_depth == 0x40);
 
-    /* 14. AVX-aligned function with escaping LEA [rbp - 0x40] still gets callee_save_private! */
+    /* 14. AVX-aligned function with escaping LEA [rbp - 0x40] passed to CALL still gets callee_save_private! */
     TsoInsn avx_cs[] = {
         avx[0], avx[1], avx[2], avx[3], avx[4], avx[5],
         mk_in(0x18, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x40)),
-        avx[7], avx[8], avx[9], avx[10], avx[11],
+        mk_in(0x1c, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x20, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, -0x10)),
+        mk_in(0x24, M(POP), 1, mk_reg(R14, 8), none_op()),
+        mk_in(0x28, M(POP), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x2c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x30, M(RET), 0, none_op(), none_op()),
     };
-    TsoStackInfo scs = analyze_stack_frame(avx_cs, 12, NULL, 0, NULL, 0, 0, 0x00, 0x30);
+    TsoStackInfo scs = analyze_stack_frame(avx_cs, 13, NULL, 0, NULL, 0, 0, 0x00, 0x34);
     assert(scs.stack_private == 0 && scs.callee_save_private == 1 && scs.callee_saved_bytes == 16);
-    assert(tso_is_callee_save_insn(scs, avx_cs, 12, 0, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
-    assert(tso_is_callee_save_insn(scs, avx_cs, 12, 2, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
-    assert(tso_is_callee_save_insn(scs, avx_cs, 12, 8, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
-    assert(tso_is_callee_save_insn(scs, avx_cs, 12, 9, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
-    assert(tso_is_callee_save_insn(scs, avx_cs, 12, 10, NULL, 0, NULL, 0, 0x00, 0x30) == 1);
-    assert(tso_is_callee_save_insn(scs, avx_cs, 12, 7, NULL, 0, NULL, 0, 0x00, 0x30) == 0); /* lea rsp */
+    assert(tso_is_callee_save_insn(scs, avx_cs, 13, 0, NULL, 0, NULL, 0, 0x00, 0x34) == 1);
+    assert(tso_is_callee_save_insn(scs, avx_cs, 13, 2, NULL, 0, NULL, 0, 0x00, 0x34) == 1);
+    assert(tso_is_callee_save_insn(scs, avx_cs, 13, 9, NULL, 0, NULL, 0, 0x00, 0x34) == 1);
+    assert(tso_is_callee_save_insn(scs, avx_cs, 13, 10, NULL, 0, NULL, 0, 0x00, 0x34) == 1);
+    assert(tso_is_callee_save_insn(scs, avx_cs, 13, 11, NULL, 0, NULL, 0, 0x00, 0x34) == 1);
+    assert(tso_is_callee_save_insn(scs, avx_cs, 13, 8, NULL, 0, NULL, 0, 0x00, 0x34) == 0); /* lea rsp */
 
     /* 15. Negative: branch-target NOP after pop rbp must NOT re-enable lea rsp / mov rsp, rbp. */
     uint64_t nop_tgt[] = {0x0c};
@@ -889,6 +900,245 @@ static void test_avx_aligned_prologue_and_lea_epilogue(void) {
     assert(analyze_stack_frame(pop_leave, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).stack_private == 0);
 }
 
+static void test_leaf_non_escaping_lea(void) {
+    /* 1. Positive: leaf with LEA [rbp - 0x20] dereferenced (not stored as value, not returned). */
+    TsoInsn leaf_pos[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(MOV), 2, mk_mem(RAX, 0, 8), mk_reg(RDI, 8)),
+        mk_in(0x14, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RAX, 0, 8)),
+        mk_in(0x18, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x1c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x20, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sp = analyze_stack_frame(leaf_pos, 9, NULL, 0, NULL, 0, 0, 0x00, 0x24);
+    assert(sp.stack_private == 1 && sp.leaf_lea_private == 1 && sp.fp_valid == 1 && sp.frame_depth == 0x28);
+    assert(sp.is_leaf == 1);
+
+    /* 2. Positive: leaf with LEA [rsp + 0x08] dereferenced and overwritten before return. */
+    TsoInsn leaf_rsp[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RCX, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(MOV), 2, mk_mem(RCX, 0, 8), mk_reg(RDI, 8)),
+        mk_in(0x0c, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RCX, 0, 8)),
+        mk_in(0x10, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sr = analyze_stack_frame(leaf_rsp, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18);
+    assert(sr.stack_private == 1 && sr.leaf_lea_private == 1 && sr.frame_depth == 0x20);
+
+    /* 3. Negative: leaf storing stack-derived address to memory (as value operand). */
+    TsoInsn esc_store[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(MOV), 2, mk_mem(RDI, 0, 8), mk_reg(RAX, 8)),
+        mk_in(0x14, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x18, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x1c, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(esc_store, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20).stack_private == 0);
+
+    /* 4. Negative: leaf returning stack-derived address in RAX or RDX. */
+    TsoInsn esc_ret_rax[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(esc_ret_rax, 4, NULL, 0, NULL, 0, 0, 0x00, 0x10).stack_private == 0);
+    esc_ret_rax[1] = mk_in(0x04, M(LEA), 2, mk_reg(RDX, 8), mk_agen(RSP, 0x08));
+    assert(analyze_stack_frame(esc_ret_rax, 4, NULL, 0, NULL, 0, 0, 0x00, 0x10).stack_private == 0);
+
+    /* 5. Negative: taint propagated via copy + LEA offset then stored to memory. */
+    TsoInsn esc_chain[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RCX, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(MOV), 2, mk_reg(R8, 8), mk_reg(RCX, 8)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(R9, 8), mk_agen(R8, 4)),
+        mk_in(0x10, M(MOV), 2, mk_mem(RDI, 0, 8), mk_reg(R9, 8)),
+        mk_in(0x14, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x18, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(esc_chain, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c).stack_private == 0);
+
+    /* 6. Positive: non-escaping LEA with caller-confirmed no_return call (e.g. __stack_chk_fail). */
+    TsoInsn leaf_noret[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RCX, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(MOV), 2, mk_mem(RCX, 0, 8), mk_reg(RDI, 8)),
+        mk_in(0x0c, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x10, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    uint8_t noret[6] = {0, 0, 0, 1, 0, 0};
+    TsoStackInfo snr = analyze_stack_frame_ex(leaf_noret, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18, noret, 0);
+    assert(snr.stack_private == 1 && snr.leaf_lea_private == 1 && snr.is_leaf == 0);
+    /* Same with has_interp == 1: leaf relaxation disabled. */
+    TsoStackInfo sni = analyze_stack_frame_ex(leaf_noret, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18, noret, 1);
+    assert(sni.stack_private == 0 && sni.leaf_lea_private == 0 && sni.is_leaf == 0);
+}
+
+static void test_avx_aligned_callee_save_with_rsp_lea(void) {
+    /* 1. Positive: AVX-aligned FP frame with LEA rdi, [rsp + 0x10] (0 <= 0x10 < 0xc0) keeps callee_save_private. */
+    TsoInsn avx_rsp[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(PUSH), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x0c, M(PUSH), 1, mk_reg(R14, 8), none_op()),
+        mk_in(0x10, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1)),
+        mk_in(0x14, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0xc0, 4)),
+        mk_in(0x18, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 0x10)),
+        mk_in(0x1c, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x20, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, -0x10)),
+        mk_in(0x24, M(POP), 1, mk_reg(R14, 8), none_op()),
+        mk_in(0x28, M(POP), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x2c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x30, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo ok = analyze_stack_frame(avx_rsp, 13, NULL, 0, NULL, 0, 0, 0x00, 0x34);
+    assert(ok.stack_private == 0 && ok.callee_save_private == 1 && ok.callee_saved_bytes == 16);
+    /* Boundary: disp == 0 and disp == 0xbf accepted. */
+    avx_rsp[6] = mk_in(0x18, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 0));
+    assert(analyze_stack_frame(avx_rsp, 13, NULL, 0, NULL, 0, 0, 0x00, 0x34).callee_save_private == 1);
+    avx_rsp[6] = mk_in(0x18, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 0xbf));
+    assert(analyze_stack_frame(avx_rsp, 13, NULL, 0, NULL, 0, 0, 0x00, 0x34).callee_save_private == 1);
+
+    /* 2. Negative: disp == pro_depth (0xc0), disp > pro_depth (0xc8), disp < 0 (-8), indexed [rsp+rax+0x10]. */
+    const int64_t bad[] = { 0xc0, 0xc8, -8 };
+    for (size_t i = 0; i < 3; ++i) {
+        avx_rsp[6] = mk_in(0x18, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, bad[i]));
+        assert(analyze_stack_frame(avx_rsp, 13, NULL, 0, NULL, 0, 0, 0x00, 0x34).callee_save_private == 0);
+    }
+    BbOp idx = mk_agen(RSP, 0x10);
+    idx.index = RAX;
+    idx.scale = 1;
+    avx_rsp[6] = mk_in(0x18, M(LEA), 2, mk_reg(RDI, 8), idx);
+    assert(analyze_stack_frame(avx_rsp, 13, NULL, 0, NULL, 0, 0, 0x00, 0x34).callee_save_private == 0);
+
+    /* 3. Negative: mid-body SUB rsp invalidates frame_depth_ok -> rejects callee_save_private when [rsp+K] LEA used. */
+    TsoInsn avx_mod[] = {
+        avx_rsp[0], avx_rsp[1], avx_rsp[2], avx_rsp[3], avx_rsp[4], avx_rsp[5],
+        mk_in(0x18, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 0x10)),
+        mk_in(0x1c, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x10, 4)),
+        mk_in(0x20, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, -0x10)),
+        mk_in(0x24, M(POP), 1, mk_reg(R14, 8), none_op()),
+        mk_in(0x28, M(POP), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x2c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x30, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(avx_mod, 13, NULL, 0, NULL, 0, 0, 0x00, 0x34).callee_save_private == 0);
+}
+
+static void test_red_zone_leaf(void) {
+    /* 1. Positive: frameless pure leaf accessing Red Zone [-128 .. 0). */
+    TsoInsn rz[] = {
+        mk_in(0x00, M(MOV), 2, mk_mem(RSP, -8, 8), mk_reg(RDI, 8)),
+        mk_in(0x04, M(MOV), 2, mk_mem(RSP, -128, 8), mk_reg(RSI, 8)),
+        mk_in(0x08, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RSP, -8, 8)),
+        mk_in(0x0c, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo s = analyze_stack_frame(rz, 4, NULL, 0, NULL, 0, 0, 0x00, 0x10);
+    assert(s.stack_private == 1 && s.is_leaf == 1 && s.frame_depth == 0);
+    BbOp rz_m8 = mk_mem(RSP, -8, 8);
+    BbOp rz_m128 = mk_mem(RSP, -128, 8);
+    BbOp rz_m1 = mk_mem(RSP, -1, 1);
+    BbOp rz_oob_132 = mk_mem(RSP, -132, 4);
+    BbOp rz_oob_129 = mk_mem(RSP, -129, 1);
+    BbOp rz_straddle = mk_mem(RSP, -4, 8);
+    BbOp rz_zero = mk_mem(RSP, 0, 8);
+    assert(tso_op_is_priv_stack(s, &rz_m8) == 1);
+    assert(tso_op_is_priv_stack(s, &rz_m128) == 1);
+    assert(tso_op_is_priv_stack(s, &rz_m1) == 1);
+    assert(tso_op_is_priv_stack(s, &rz_oob_132) == 0);
+    assert(tso_op_is_priv_stack(s, &rz_oob_129) == 0);
+    assert(tso_op_is_priv_stack(s, &rz_straddle) == 0);
+    assert(tso_op_is_priv_stack(s, &rz_zero) == 0);
+
+    /* 2. Negative: non-leaf with CALL. */
+    TsoInsn non_leaf[] = {
+        mk_in(0x00, M(MOV), 2, mk_mem(RSP, -8, 8), mk_reg(RDI, 8)),
+        mk_in(0x04, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x08, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo snl = analyze_stack_frame(non_leaf, 3, NULL, 0, NULL, 0, 0, 0x00, 0x0c);
+    assert(snl.is_leaf == 0 && tso_op_is_priv_stack(snl, &rz_m8) == 0);
+
+    /* 3. Negative: leaf with body PUSH/POP (after prologue SUB rsp). */
+    TsoInsn body_push[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(PUSH), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x10, M(POP), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x14, M(MOV), 2, mk_mem(RBP, -8, 8), mk_reg(RAX, 8)),
+        mk_in(0x18, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x1c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x20, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sbp = analyze_stack_frame(body_push, 9, NULL, 0, NULL, 0, 0, 0x00, 0x24);
+    assert(sbp.stack_private == 1 && sbp.is_leaf == 0 && tso_op_is_priv_stack(sbp, &rz_m8) == 0);
+
+    /* 4. Negative: tail-call with rsp != entry_rsp. */
+    TsoInsn bad_tail[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x10, 4)),
+        mk_in(0x04, M(MOV), 2, mk_mem(RSP, -8, 8), mk_reg(RDI, 8)),
+        mk_in(0x08, M(JMP), 1, mk_imm(0x1000, 4), none_op()),
+    };
+    TsoStackInfo sbt = analyze_stack_frame(bad_tail, 3, NULL, 0, NULL, 0, 0, 0x00, 0x0c);
+    assert(sbt.is_leaf == 0 && tso_op_is_priv_stack(sbt, &rz_m8) == 0);
+
+    /* 5. Positive: tail-call with rsp == entry_rsp (frameless JMP). */
+    TsoInsn good_tail[] = {
+        mk_in(0x00, M(MOV), 2, mk_mem(RSP, -8, 8), mk_reg(RDI, 8)),
+        mk_in(0x04, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RSP, -8, 8)),
+        mk_in(0x08, M(JMP), 1, mk_imm(0x1000, 4), none_op()),
+    };
+    TsoStackInfo sgt = analyze_stack_frame(good_tail, 3, NULL, 0, NULL, 0, 0, 0x00, 0x0c);
+    assert(sgt.stack_private == 1 && sgt.is_leaf == 1 && tso_op_is_priv_stack(sgt, &rz_m8) == 1);
+}
+
+static void test_partial_xchg_xadd_cmpxchg_taint(void) {
+    /* 1. Partial-width XCHG al, bl must preserve taint on RAX (upper bits unchanged) and taint RBX. */
+    TsoInsn xchg8[] = {
+        mk_in(0x00, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, -8)),
+        mk_in(0x04, M(XCHG), 2, mk_reg(RAX, 1), mk_reg(RBX, 1)),
+        mk_in(0x08, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(xchg8, 3, NULL, 0, NULL, 0, 0, 0x00, 0x0c).stack_private == 0);
+
+    /* 2. Full-width 64-bit XCHG rax, rbx swaps taint cleanly: RAX becomes untainted. */
+    TsoInsn xchg64[] = {
+        mk_in(0x00, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, -8)),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBX, 8), mk_imm(0, 4)),
+        mk_in(0x08, M(XCHG), 2, mk_reg(RAX, 8), mk_reg(RBX, 8)),
+        mk_in(0x0c, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(xchg64, 4, NULL, 0, NULL, 0, 0, 0x00, 0x10).stack_private == 1);
+
+    /* 3. XADD rdi, rax propagates taint from rdi into rax (returned). */
+    TsoInsn xadd_fn[] = {
+        mk_in(0x00, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, -8)),
+        mk_in(0x04, M(MOV), 2, mk_reg(RAX, 8), mk_imm(0, 4)),
+        mk_in(0x08, M(XADD), 2, mk_reg(RDI, 8), mk_reg(RAX, 8)),
+        mk_in(0x0c, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(xadd_fn, 4, NULL, 0, NULL, 0, 0, 0x00, 0x10).stack_private == 0);
+
+    /* 4. CMPXCHG rdi, rsi propagates taint from rdi into RAX (returned on mismatch). */
+    TsoInsn cmpxchg_fn[] = {
+        mk_in(0x00, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, -8)),
+        mk_in(0x04, M(MOV), 2, mk_reg(RAX, 8), mk_imm(0, 4)),
+        mk_in(0x08, M(MOV), 2, mk_reg(RSI, 8), mk_imm(0, 4)),
+        mk_in(0x0c, M(CMPXCHG), 2, mk_reg(RDI, 8), mk_reg(RSI, 8)),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(cmpxchg_fn, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).stack_private == 0);
+}
+
 int main(void) {
     test_pure_fp_and_bounds();
     test_lea_and_rsp_escapes();
@@ -900,6 +1150,10 @@ int main(void) {
     test_epilogue_indirect_tail();
     test_frameless_pop_rbp();
     test_avx_aligned_prologue_and_lea_epilogue();
+    test_leaf_non_escaping_lea();
+    test_avx_aligned_callee_save_with_rsp_lea();
+    test_red_zone_leaf();
+    test_partial_xchg_xadd_cmpxchg_taint();
     puts("test_tso_stack: PASS");
     return 0;
 }
