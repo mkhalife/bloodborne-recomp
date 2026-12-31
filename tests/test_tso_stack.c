@@ -1139,6 +1139,176 @@ static void test_partial_xchg_xadd_cmpxchg_taint(void) {
     assert(analyze_stack_frame(cmpxchg_fn, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).stack_private == 0);
 }
 
+static uint8_t mock_callee_noescape(uint64_t target, void *ctx) {
+    (void)ctx;
+    if (target == 0x200) return 0x01u;                         /* arg0 (rdi) non-escaping */
+    if (target == 0x300) return 0x07u | TSO_CALLEE_RET_ARG0;   /* memcpy/memmove model */
+    if (target == 0x400) return 0x05u | TSO_CALLEE_RET_ARG0;   /* memset model (rsi escapes as byte value) */
+    return 0x00u;                                              /* unknown/escaping callee */
+}
+
+static void test_interprocedural_non_escaping(void) {
+    /* 1. Positive: LEA [rbp - 0x20] passed in RDI to callee 0x200 (param 0 non-escaping). */
+    TsoInsn call_safe[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(CALL), 1, mk_imm(0x1f0, 4), none_op()), /* 0x10 + 0x1f0 = 0x200 */
+        mk_in(0x14, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x18, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x1c, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo s1 = analyze_stack_frame_ip(call_safe, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
+                                             NULL, 0, mock_callee_noescape, NULL);
+    assert(s1.stack_private == 1 && s1.leaf_lea_private == 1 && s1.is_leaf == 0 && s1.fp_valid == 1);
+
+    /* 2. Negative: LEA [rbp - 0x20] passed in RSI (param 1) to callee 0x200 (only param 0 non-escaping). */
+    call_safe[3] = mk_in(0x0c, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RBP, -0x20));
+    TsoStackInfo s2 = analyze_stack_frame_ip(call_safe, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
+                                             NULL, 0, mock_callee_noescape, NULL);
+    assert(s2.stack_private == 0 && s2.leaf_lea_private == 0);
+
+    /* 3. Negative: LEA [rbp - 0x20] passed in RDI to unknown callee 0x900. */
+    call_safe[3] = mk_in(0x0c, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x20));
+    call_safe[4] = mk_in(0x10, M(CALL), 1, mk_imm(0x8f0, 4), none_op()); /* 0x900 */
+    TsoStackInfo s3 = analyze_stack_frame_ip(call_safe, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
+                                             NULL, 0, mock_callee_noescape, NULL);
+    assert(s3.stack_private == 0);
+
+    /* 4. Negative: memcpy-like call (TSO_CALLEE_RET_ARG0) with tainted RDI taints RAX; returning RAX escapes. */
+    TsoInsn memcpy_ret[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(CALL), 1, mk_imm(0x2f0, 4), none_op()), /* 0x300 */
+        mk_in(0x14, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x18, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x1c, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame_ip(memcpy_ret, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
+                                  NULL, 0, mock_callee_noescape, NULL).stack_private == 0);
+
+    /* 5. Positive: memcpy-like call with tainted RSI (not RDI) keeps RAX untainted even when returned. */
+    memcpy_ret[3] = mk_in(0x0c, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RBP, -0x20));
+    TsoStackInfo s5 = analyze_stack_frame_ip(memcpy_ret, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
+                                             NULL, 0, mock_callee_noescape, NULL);
+    assert(s5.stack_private == 1 && s5.leaf_lea_private == 1);
+
+    /* 6. Positive: memcpy-like call with tainted RDI followed by overwriting RAX before RET. */
+    TsoInsn memcpy_clobber[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(CALL), 1, mk_imm(0x2f0, 4), none_op()), /* 0x300 */
+        mk_in(0x14, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x18, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x1c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x20, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame_ip(memcpy_clobber, 9, NULL, 0, NULL, 0, 0, 0x00, 0x24,
+                                  NULL, 0, mock_callee_noescape, NULL).stack_private == 1);
+
+    /* 7. Negative: memset-like call (0x05) rejects tainted RSI (fill byte). */
+    TsoInsn memset_rsi[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(CALL), 1, mk_imm(0x3f8, 4), none_op()), /* 0x400 */
+        mk_in(0x0c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame_ip(memset_rsi, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14,
+                                  NULL, 0, mock_callee_noescape, NULL).stack_private == 0);
+
+    /* 8. Positive vs negative init_taint summary check for param 0 (RDI). */
+    TsoInsn sum_safe[] = {
+        mk_in(0x00, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RDI, 0, 8)),
+        mk_in(0x04, M(RET), 0, none_op(), none_op()),
+    };
+    assert(tso_taint_non_escaping(sum_safe, 2, 0, 0, 0, 0x00, 0x08, NULL, NULL,
+                                  (uint16_t)(1u << RDI), mock_callee_noescape, NULL) == 1);
+    TsoInsn sum_esc_ret[] = {
+        mk_in(0x00, M(MOV), 2, mk_reg(RAX, 8), mk_reg(RDI, 8)),
+        mk_in(0x04, M(RET), 0, none_op(), none_op()),
+    };
+    assert(tso_taint_non_escaping(sum_esc_ret, 2, 0, 0, 0, 0x00, 0x08, NULL, NULL,
+                                  (uint16_t)(1u << RDI), mock_callee_noescape, NULL) == 0);
+    TsoInsn sum_esc_store[] = {
+        mk_in(0x00, M(MOV), 2, mk_mem(RSI, 0, 8), mk_reg(RDI, 8)),
+        mk_in(0x04, M(RET), 0, none_op(), none_op()),
+    };
+    assert(tso_taint_non_escaping(sum_esc_store, 2, 0, 0, 0, 0x00, 0x08, NULL, NULL,
+                                  (uint16_t)(1u << RDI), mock_callee_noescape, NULL) == 0);
+}
+
+static void test_cmpxchg16b_and_mulx_taint(void) {
+    /* 1. CMPXCHG16B escapes when any of RAX/RBX/RCX/RDX is tainted. */
+    const int regs4[4] = {RAX, RBX, RCX, RDX};
+    for (int i = 0; i < 4; ++i) {
+        TsoInsn cmpx[] = {
+            mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+            mk_in(0x04, M(LEA), 2, mk_reg(regs4[i], 8), mk_agen(RSP, 0x08)),
+            mk_in(0x08, M(CMPXCHG16B), 1, mk_mem(RDI, 0, 16), none_op()),
+            mk_in(0x0c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+            mk_in(0x10, M(RET), 0, none_op(), none_op()),
+        };
+        assert(analyze_stack_frame(cmpx, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).stack_private == 0);
+    }
+
+    /* 2. CMPXCHG16B with untainted RAX/RBX/RCX/RDX stays private. */
+    TsoInsn cmpx_ok[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(R8, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(CMPXCHG16B), 1, mk_mem(RDI, 0, 16), none_op()),
+        mk_in(0x0c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(cmpx_ok, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).stack_private == 1);
+
+    /* 3. MULX propagates taint from RDX to BOTH op[0] (hi) and op[1] (lo). */
+    TsoInsn mulx_rdx_hi = mk_in(0x08, M(MULX), 2, mk_reg(R8, 8), mk_reg(R9, 8));
+    mulx_rdx_hi.in.count = 3;
+    mulx_rdx_hi.in.op[2] = mk_reg(RSI, 8);
+    TsoInsn mulx_rdx_esc[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RDX, 8), mk_agen(RSP, 0x08)),
+        mulx_rdx_hi,
+        mk_in(0x0c, M(MOV), 2, mk_mem(RDI, 0, 8), mk_reg(R9, 8)),
+        mk_in(0x10, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(mulx_rdx_esc, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18).stack_private == 0);
+
+    /* 4. MULX propagates taint from op[2] to op[1] (and op[0]). */
+    TsoInsn mulx_op2_esc[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RSP, 0x08)),
+        mulx_rdx_hi,
+        mk_in(0x0c, M(MOV), 2, mk_mem(RDI, 0, 8), mk_reg(R8, 8)),
+        mk_in(0x10, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(mulx_op2_esc, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18).stack_private == 0);
+
+    /* 5. Untainted 64-bit MULX clears prior taint in both op[0] and op[1]. */
+    TsoInsn mulx_clear_in = mk_in(0x0c, M(MULX), 2, mk_reg(R8, 8), mk_reg(R9, 8));
+    mulx_clear_in.in.count = 3;
+    mulx_clear_in.in.op[2] = mk_reg(RCX, 8);
+    TsoInsn mulx_clear[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(R8, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(LEA), 2, mk_reg(R9, 8), mk_agen(RSP, 0x08)),
+        mulx_clear_in,
+        mk_in(0x10, M(MOV), 2, mk_mem(RDI, 0, 8), mk_reg(R8, 8)),
+        mk_in(0x14, M(MOV), 2, mk_mem(RDI, 8, 8), mk_reg(R9, 8)),
+        mk_in(0x18, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x1c, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(mulx_clear, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20).stack_private == 1);
+}
+
 int main(void) {
     test_pure_fp_and_bounds();
     test_lea_and_rsp_escapes();
@@ -1154,6 +1324,8 @@ int main(void) {
     test_avx_aligned_callee_save_with_rsp_lea();
     test_red_zone_leaf();
     test_partial_xchg_xadd_cmpxchg_taint();
+    test_cmpxchg16b_and_mulx_taint();
+    test_interprocedural_non_escaping();
     puts("test_tso_stack: PASS");
     return 0;
 }

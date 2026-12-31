@@ -44,6 +44,24 @@ static uint64_t *ro_got;
 static size_t ro_got_count;
 static int by_offset(const void *a, const void *b);
 static int tso_stack;
+static uint64_t stack_chk_guard_got;
+static int has_stack_chk_guard_got;
+static int v16_enabled = 1;
+static int use_v16;
+static uint64_t *jt_ro_loads;
+static size_t jt_ro_load_count, jt_ro_load_cap;
+static uint32_t guard_ptr_mask;
+static uint64_t v16_funcs, bbvec_funcs, vst_st_downgraded, ret_blocks_cloned;
+static uint64_t cs_verified_funcs, cs_calls_preserved;
+static uint64_t noescape_fn_count;
+static uint8_t *cs_verified;
+static uint8_t *param_noescape;
+static int bbrecomp_has_cs_verified(uint64_t t);
+static int is_jt_ro_load(uint64_t off) {
+    for (size_t i = 0; i < jt_ro_load_count; ++i)
+        if (jt_ro_loads[i] == off) return 1;
+    return 0;
+}
 /* True iff the entire [off, off + size) span is covered by 8-byte R_X86_64_GLOB_DAT slots. */
 static int is_ro_got(uint64_t off, uint64_t size) {
     if (!ro_got_count || !size || off + size < off) return 0;
@@ -74,6 +92,7 @@ static int is_ro_offset(uint64_t off, uint64_t size) {
 }
 
 static int snippet_mode;
+static int trace_points;
 static int tso_sync;
 static int direct_imports;
 static int dead_flags_enabled = 1;
@@ -88,7 +107,7 @@ static uint32_t ro_base_mask;
 static uint64_t ro_base_off[16];
 enum { TSO_STACK_RSP = 1, TSO_STACK_PRIV = 2 };
 typedef struct {
-    uint64_t total, ro, ro_base_hits, stack, cs, ret, func, live;
+    uint64_t total, ro, ro_base_hits, ro_guard_hits, ro_jt_hits, stack, cs, ret, func, live;
 } TsoMemStats;
 static TsoMemStats tso_mem;
 static void tso_count(uint64_t *bucket) {
@@ -138,17 +157,17 @@ static const char *st_ret_fn(void) {
 static int is_gpr_self_xor(const BbInsn *in);
 static int is_vec_self_xor(const BbInsn *in);
 static const char *vld_fn(int ro, int stack) {
-    if (ro) { tso_count(&tso_mem.ro); return "rc_vld_ro"; }
-    if (!func_ordered) { tso_count(&tso_mem.func); return "rc_vld_plain"; }
-    if (stack & TSO_STACK_PRIV) { tso_count(&tso_mem.stack); return "rc_vld_plain"; }
+    if (ro) { tso_count(&tso_mem.ro); return use_v16 ? "rc_v16_ld_ro" : "rc_vld_ro"; }
+    if (!func_ordered) { tso_count(&tso_mem.func); return use_v16 ? "rc_v16_ld_plain" : "rc_vld_plain"; }
+    if (stack & TSO_STACK_PRIV) { tso_count(&tso_mem.stack); return use_v16 ? "rc_v16_ld_plain" : "rc_vld_plain"; }
     tso_count(NULL);
-    return "rc_vld";
+    return use_v16 ? "rc_v16_ld" : "rc_vld";
 }
 static const char *vst_fn(int stack) {
-    if (!func_ordered) { tso_count(&tso_mem.func); return "rc_vst_plain"; }
-    if (stack & TSO_STACK_PRIV) { tso_count(&tso_mem.stack); return "rc_vst_plain"; }
+    if (!func_ordered) { tso_count(&tso_mem.func); return use_v16 ? "rc_v16_st_plain" : "rc_vst_plain"; }
+    if (stack & TSO_STACK_PRIV) { tso_count(&tso_mem.stack); return use_v16 ? "rc_v16_st_plain" : "rc_vst_plain"; }
     tso_count(NULL);
-    return "rc_vst";
+    return use_v16 ? "rc_v16_st" : "rc_vst";
 }
 
 static void map_image(const char *path) {
@@ -179,8 +198,15 @@ static void map_image(const char *path) {
         if (segment_count < 64) segments[segment_count++] = (Seg){ph->p_vaddr, ph->p_vaddr + ph->p_memsz, !!(ph->p_flags & 2), !!(ph->p_flags & 1)};
         if (ph->p_flags & 1) bbcpu_add_guest_code(base + ph->p_vaddr, ph->p_memsz);
     }
-    /* Generic ELF-only immutable GOT slots (R_X86_64_GLOB_DAT) from PT_DYNAMIC + PT_SCE_DYNLIBDATA.
-     * Strictly populated by the dynamic linker before guest execution starts. */
+    /* Generic ELF-only immutable GOT slots (R_X86_64_GLOB_DAT) and __stack_chk_guard
+     * (f7uOxY9mM1U#p#J) from PT_DYNAMIC + PT_SCE_DYNLIBDATA. Strictly populated by the dynamic
+     * linker before guest execution starts. */
+    typedef struct {
+        uint32_t st_name;
+        uint8_t st_info, st_other;
+        uint16_t st_shndx;
+        uint64_t st_value, st_size;
+    } Elf64_Sym;
     enum {
         BB_PT_DYNAMIC = 2u,
         BB_PT_SCE_DYNLIBDATA = 0x61000000u,
@@ -188,6 +214,11 @@ static void map_image(const char *path) {
         BB_DT_SCE_RELA = 0x6100002fu,
         BB_DT_SCE_RELASZ = 0x61000031u,
         BB_DT_SCE_RELAENT = 0x61000033u,
+        BB_DT_SCE_STRTAB = 0x61000035u,
+        BB_DT_SCE_STRTABSZ = 0x61000037u,
+        BB_DT_SCE_SYMTAB = 0x61000039u,
+        BB_DT_SCE_SYMENT = 0x6100003bu,
+        BB_DT_SCE_SYMTABSZ = 0x6100003fu,
         BB_R_X86_64_GLOB_DAT = 6u,
     };
     uint64_t dyn_off = 0, dyn_sz = 0, dld_off = 0, dld_sz = 0;
@@ -204,8 +235,12 @@ static void map_image(const char *path) {
     free(ro_got);
     ro_got = NULL;
     ro_got_count = 0;
+    stack_chk_guard_got = 0;
+    has_stack_chk_guard_got = 0;
     if (dyn_sz >= sizeof(Elf64_Dyn) && dld_sz >= sizeof(Elf64_Rela)) {
         uint64_t rela_off = 0, rela_sz = 0, rela_ent = 0;
+        uint64_t sym_off = 0, sym_sz = 0, sym_ent = 0;
+        uint64_t str_off = 0, str_sz = 0;
         for (uint64_t pos = 0; pos + sizeof(Elf64_Dyn) <= dyn_sz; pos += sizeof(Elf64_Dyn)) {
             Elf64_Dyn d;
             memcpy(&d, data + dyn_off + pos, sizeof(d));
@@ -213,6 +248,29 @@ static void map_image(const char *path) {
             if (d.d_tag == BB_DT_SCE_RELA) rela_off = d.d_val;
             else if (d.d_tag == BB_DT_SCE_RELASZ) rela_sz = d.d_val;
             else if (d.d_tag == BB_DT_SCE_RELAENT) rela_ent = d.d_val;
+            else if (d.d_tag == BB_DT_SCE_SYMTAB) sym_off = d.d_val;
+            else if (d.d_tag == BB_DT_SCE_SYMTABSZ) sym_sz = d.d_val;
+            else if (d.d_tag == BB_DT_SCE_SYMENT) sym_ent = d.d_val;
+            else if (d.d_tag == BB_DT_SCE_STRTAB) str_off = d.d_val;
+            else if (d.d_tag == BB_DT_SCE_STRTABSZ) str_sz = d.d_val;
+        }
+        uint64_t guard_sym_idx = UINT64_MAX;
+        if (sym_ent == sizeof(Elf64_Sym) && sym_off <= dld_sz && sym_sz <= dld_sz - sym_off &&
+            str_off <= dld_sz && str_sz <= dld_sz - str_off && str_sz > 0) {
+            const char *strs = (const char *)(data + dld_off + str_off);
+            const uint64_t nsyms = sym_sz / sym_ent;
+            for (uint64_t sidx = 0; sidx < nsyms; ++sidx) {
+                Elf64_Sym sym;
+                memcpy(&sym, data + dld_off + sym_off + sidx * sym_ent, sizeof(sym));
+                if (sym.st_name < str_sz) {
+                    const char *name = strs + sym.st_name;
+                    const size_t max_len = (size_t)(str_sz - sym.st_name);
+                    if (strnlen(name, max_len) == 15 && !memcmp(name, "f7uOxY9mM1U#p#J", 15)) {
+                        guard_sym_idx = sidx;
+                        break;
+                    }
+                }
+            }
         }
         if (rela_ent == sizeof(Elf64_Rela) && rela_off <= dld_sz && rela_sz <= dld_sz - rela_off) {
             for (uint64_t pos = 0; pos + sizeof(Elf64_Rela) <= rela_sz; pos += sizeof(Elf64_Rela)) {
@@ -221,6 +279,10 @@ static void map_image(const char *path) {
                 if ((r.r_info & 0xffffffffu) == BB_R_X86_64_GLOB_DAT) {
                     ro_got = realloc(ro_got, (ro_got_count + 1) * sizeof(*ro_got));
                     ro_got[ro_got_count++] = r.r_offset;
+                    if (guard_sym_idx != UINT64_MAX && (r.r_info >> 32) == guard_sym_idx && r.r_addend == 0) {
+                        stack_chk_guard_got = r.r_offset;
+                        has_stack_chk_guard_got = 1;
+                    }
                 }
             }
             if (ro_got_count) {
@@ -417,6 +479,17 @@ static int rip_ro(uint64_t off, const BbInsn *in, const BbOp *op) {
     if (op->base == 0xfe)
         return !is_redirect_site(off, NULL) &&
                is_ro_offset(off + in->length + (uint64_t)op->disp, op->size);
+    if (!snippet_mode && tso_stack && has_stack_chk_guard_got &&
+        op->base < 16 && op->index == 0xff && op->disp == 0 && op->size == 8 &&
+        (guard_ptr_mask & (1u << op->base))) {
+        ++tso_mem.ro_guard_hits;
+        return 1;
+    }
+    if (!snippet_mode && tso_stack && in->mnemonic == M(MOVSXD) && op->type == OP_MEM && op->size == 4 &&
+        is_jt_ro_load(off)) {
+        ++tso_mem.ro_jt_hits;
+        return 1;
+    }
     if (!snippet_mode && op->base < 16 && op->index == 0xff && (ro_base_mask & (1u << op->base))) {
         if (is_ro_offset(ro_base_off[op->base] + (uint64_t)op->disp, op->size)) {
             ++tso_mem.ro_base_hits;
@@ -426,11 +499,11 @@ static int rip_ro(uint64_t off, const BbInsn *in, const BbOp *op) {
     return 0;
 }
 /* The vector load for a memory operand: in a relaxed function a live redirect site still needs a
- * volatile load (rc_vld_live); ordered functions use the ordered load, which is volatile too. */
+ * volatile load (rc_vld_live / rc_v16_ld_live); ordered functions use the ordered load. */
 static const char *vld_op_fn(uint64_t off, const BbInsn *in, const BbOp *op, int stack) {
     if (!func_ordered && op->base == 0xfe && is_redirect_site(off, NULL)) {
         tso_count(&tso_mem.live);
-        return "rc_vld_live";
+        return use_v16 ? "rc_v16_ld_live" : "rc_vld_live";
     }
     return vld_fn(rip_ro(off, in, op), stack);
 }
@@ -650,14 +723,38 @@ static void emit_direct_import_body(DirectImportKind di) {
     case DI_I2_U64:  emit("r[RAX] = ((uint64_t (*)(uint64_t, uint64_t))(uintptr_t)fp)(r[RDI], r[RSI]);"); break;
     case DI_I3_I32:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint64_t, uint64_t))(uintptr_t)fp)(r[RDI], r[RSI], r[RDX]);"); break;
     case DI_I3_U64:  emit("r[RAX] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t))(uintptr_t)fp)(r[RDI], r[RSI], r[RDX]);"); break;
-    case DI_F1:      emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float))(uintptr_t)fp)(xmm[0].f[0]); rc_vset(&xmm[0], rv, 16, 1);"); break;
-    case DI_F2:      emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, float))(uintptr_t)fp)(xmm[0].f[0], xmm[1].f[0]); rc_vset(&xmm[0], rv, 16, 1);"); break;
-    case DI_FSIN:    emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, uint32_t))(uintptr_t)fp)(xmm[0].f[0], (uint32_t)r[RDI]); rc_vset(&xmm[0], rv, 16, 1);"); break;
-    case DI_FLOG:    emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, int32_t))(uintptr_t)fp)(xmm[0].f[0], (int32_t)r[RDI]); rc_vset(&xmm[0], rv, 16, 1);"); break;
-    case DI_MODFF:   emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, uint64_t))(uintptr_t)fp)(xmm[0].f[0], r[RDI]); rc_vset(&xmm[0], rv, 16, 1);"); break;
-    case DI_D1:      emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.fd[0] = ((double (*)(double))(uintptr_t)fp)(xmm[0].fd[0]); rc_vset(&xmm[0], rv, 16, 1);"); break;
-    case DI_D2:      emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.fd[0] = ((double (*)(double, double))(uintptr_t)fp)(xmm[0].fd[0], xmm[1].fd[0]); rc_vset(&xmm[0], rv, 16, 1);"); break;
-    case DI_MODF:    emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.fd[0] = ((double (*)(double, uint64_t))(uintptr_t)fp)(xmm[0].fd[0], r[RDI]); rc_vset(&xmm[0], rv, 16, 1);"); break;
+    case DI_F1:
+        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0]), 0.0f, 0.0f, 0.0f});");
+        else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float))(uintptr_t)fp)(xmm[0].f[0]); rc_vset(&xmm[0], rv, 16, 1);");
+        break;
+    case DI_F2:
+        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float, float))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0], rc_v16_as_f(xv[1])[0]), 0.0f, 0.0f, 0.0f});");
+        else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, float))(uintptr_t)fp)(xmm[0].f[0], xmm[1].f[0]); rc_vset(&xmm[0], rv, 16, 1);");
+        break;
+    case DI_FSIN:
+        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float, uint32_t))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0], (uint32_t)r[RDI]), 0.0f, 0.0f, 0.0f});");
+        else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, uint32_t))(uintptr_t)fp)(xmm[0].f[0], (uint32_t)r[RDI]); rc_vset(&xmm[0], rv, 16, 1);");
+        break;
+    case DI_FLOG:
+        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float, int32_t))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0], (int32_t)r[RDI]), 0.0f, 0.0f, 0.0f});");
+        else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, int32_t))(uintptr_t)fp)(xmm[0].f[0], (int32_t)r[RDI]); rc_vset(&xmm[0], rv, 16, 1);");
+        break;
+    case DI_MODFF:
+        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float, uint64_t))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0], r[RDI]), 0.0f, 0.0f, 0.0f});");
+        else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, uint64_t))(uintptr_t)fp)(xmm[0].f[0], r[RDI]); rc_vset(&xmm[0], rv, 16, 1);");
+        break;
+    case DI_D1:
+        if (use_v16) emit("xv[0] = rc_v16_from_d((rc_v2d){((double (*)(double))(uintptr_t)fp)(rc_v16_as_d(xv[0])[0]), 0.0});");
+        else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.fd[0] = ((double (*)(double))(uintptr_t)fp)(xmm[0].fd[0]); rc_vset(&xmm[0], rv, 16, 1);");
+        break;
+    case DI_D2:
+        if (use_v16) emit("xv[0] = rc_v16_from_d((rc_v2d){((double (*)(double, double))(uintptr_t)fp)(rc_v16_as_d(xv[0])[0], rc_v16_as_d(xv[1])[0]), 0.0});");
+        else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.fd[0] = ((double (*)(double, double))(uintptr_t)fp)(xmm[0].fd[0], xmm[1].fd[0]); rc_vset(&xmm[0], rv, 16, 1);");
+        break;
+    case DI_MODF:
+        if (use_v16) emit("xv[0] = rc_v16_from_d((rc_v2d){((double (*)(double, uint64_t))(uintptr_t)fp)(rc_v16_as_d(xv[0])[0], r[RDI]), 0.0});");
+        else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.fd[0] = ((double (*)(double, uint64_t))(uintptr_t)fp)(xmm[0].fd[0], r[RDI]); rc_vset(&xmm[0], rv, 16, 1);");
+        break;
     case DI_GNM_POP: emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint32_t))(uintptr_t)fp)(r[RDI], (uint32_t)r[RSI]);"); break;
     case DI_GNM_PS:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint32_t, uint64_t))(uintptr_t)fp)(r[RDI], (uint32_t)r[RSI], r[RDX]);"); break;
     case DI_GNM_VS:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t))(uintptr_t)fp)(r[RDI], (uint32_t)r[RSI], r[RDX], (uint32_t)r[RCX]);"); break;
@@ -905,10 +1002,19 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
             const uint64_t t = off + (uint64_t)d->disp;
             if (annotation(t)) emit("/* %s */ ", annotation(t));
             if (is_recompiled(t)) {
-                emit("{ extern RcFn d_%" PRIx64 "; const RcFn fn = d_%" PRIx64 "; " SPILL " if (__builtin_expect(fn != 0, 1)) { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
-                     "ull); c->rip = B + 0x%" PRIx64 "ull; fn(c); } else api->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64
-                     "ull); %s }\n", t, t, st_ret_fn(), next, t, t, next,
-                     noret ? "__builtin_trap();" : RELOAD " fl = c->flags; fk = FK_CPU;");
+                if (!snippet_mode && !trace_points && bbrecomp_has_cs_verified(t)) {
+                    ++cs_calls_preserved;
+                    emit("{ extern RcFn d_%" PRIx64 "; const RcFn fn = d_%" PRIx64 "; " SPILL " if (__builtin_expect(fn != 0, 1)) { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
+                         "ull); c->rip = B + 0x%" PRIx64 "ull; fn(c); } else { api->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64
+                         "ull); %s } %s }\n", t, t, st_ret_fn(), next, t, t, next,
+                         noret ? "" : "@c",
+                         noret ? "__builtin_trap();" : "@K fl = c->flags; fk = FK_CPU;");
+                } else {
+                    emit("{ extern RcFn d_%" PRIx64 "; const RcFn fn = d_%" PRIx64 "; " SPILL " if (__builtin_expect(fn != 0, 1)) { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
+                         "ull); c->rip = B + 0x%" PRIx64 "ull; fn(c); } else api->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64
+                         "ull); %s }\n", t, t, st_ret_fn(), next, t, t, next,
+                         noret ? "__builtin_trap();" : RELOAD " fl = c->flags; fk = FK_CPU;");
+                }
                 return 1;
             }
             const char *iname = import_name(t);
@@ -1027,14 +1133,19 @@ static int vlocal(int reg) {
 static int vreg(const BbOp *op) { return op->type == OP_REG && op->kind == RK_VEC && vlocal(op->reg) >= 0; }
 static int vwidth(const BbInsn *in) { return in->vex && in->vl ? in->vl : 16; }
 
-/* A vector operand's value (a BbVec expression). */
+/* A vector operand's value (a BbVec expression; wraps xv[] when use_v16 is active). */
 static int vread(uint64_t off, const BbInsn *in, const BbOp *op, Str *v) {
-    if (vreg(op)) { *v = str("xmm[%d]", op->reg); return 1; }
+    if (vreg(op)) {
+        *v = use_v16 ? str("rc_v16_to_vec(xv[%d])", op->reg) : str("xmm[%d]", op->reg);
+        return 1;
+    }
     if (op->type == OP_MEM) {
         Str a;
         int stack;
         if (!address(off, in, op, &a, &stack)) return 0;
-        *v = str("%s(%s, %d)", vld_op_fn(off, in, op, stack), a.s, op->size);
+        const char *fn = vld_op_fn(off, in, op, stack);
+        *v = use_v16 ? str("rc_v16_to_vec(%s(%s, %d))", fn, a.s, op->size)
+                     : str("%s(%s, %d)", fn, a.s, op->size);
         return 1;
     }
     if (gpr(op)) {
@@ -1046,9 +1157,45 @@ static int vread(uint64_t off, const BbInsn *in, const BbOp *op, Str *v) {
     return 0;
 }
 
-/* A statement writing BbVec `v` (`bytes` of it to a register). */
+/* A statement writing BbVec `v` (`bytes` of it to a register; converts to xv[] when use_v16 is active). */
 static int vwrite(uint64_t off, const BbInsn *in, const BbOp *op, const char *v, int bytes, Str *s) {
-    if (vreg(op)) { *s = str("rc_vset(&xmm[%d], %s, %d, %d);", op->reg, v, bytes, in->vex ? 1 : 0); return 1; }
+    if (vreg(op)) {
+        if (use_v16) *s = str("xv[%d] = rc_v16_from_vec(%s);", op->reg, v);
+        else *s = str("rc_vset(&xmm[%d], %s, %d, %d);", op->reg, v, bytes, in->vex ? 1 : 0);
+        return 1;
+    }
+    if (op->type == OP_MEM) {
+        Str a;
+        int stack;
+        if (!address(off, in, op, &a, &stack)) return 0;
+        *s = use_v16 ? str("%s(%s, %d, rc_v16_from_vec(%s));", vst_fn(stack), a.s, op->size, v)
+                     : str("%s(%s, %d, %s);", vst_fn(stack), a.s, op->size, v);
+        return 1;
+    }
+    return 0;
+}
+
+/* Native 128-bit rc_v4u operand reader/writer (used when use_v16 == 1). */
+static int v16read(uint64_t off, const BbInsn *in, const BbOp *op, Str *v) {
+    if (vreg(op)) { *v = str("xv[%d]", op->reg); return 1; }
+    if (op->type == OP_MEM) {
+        Str a;
+        int stack;
+        if (!address(off, in, op, &a, &stack)) return 0;
+        *v = str("%s(%s, %d)", vld_op_fn(off, in, op, stack), a.s, op->size);
+        return 1;
+    }
+    if (gpr(op)) {
+        Str g;
+        if (!read_op(off, in, op, 8, &g)) return 0;
+        *v = str("rc_v16_gpr(%s)", g.s);
+        return 1;
+    }
+    return 0;
+}
+
+static int v16write(uint64_t off, const BbInsn *in, const BbOp *op, const char *v, Str *s) {
+    if (vreg(op)) { *s = str("xv[%d] = %s;", op->reg, v); return 1; }
     if (op->type == OP_MEM) {
         Str a;
         int stack;
@@ -1090,7 +1237,255 @@ static int vbinary(uint64_t off, const BbInsn *in, int lanes, int bytes, int zer
     return 1;
 }
 
+static int translate_vector_v16(uint64_t off, const BbInsn *in) {
+    const int m = in->mnemonic;
+    Str a, b, mk, s;
+    switch (m) {
+    case M(VMOVAPS): case M(VMOVUPS): case M(VMOVAPD): case M(VMOVUPD): case M(VMOVDQA): case M(VMOVDQU):
+    case M(VLDDQU): case M(VMOVNTPS): case M(VMOVNTDQ): case M(VMOVNTPD): case M(VMOVNTDQA):
+        if (!v16read(off, in, &in->op[1], &a) || !v16write(off, in, &in->op[0], a.s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    case M(VMOVSS): case M(VMOVSD): {
+        const int bytes = m == M(VMOVSS) ? 4 : 8;
+        const BbOp *d = &in->op[0];
+        if (d->type == OP_MEM) {
+            Str ad;
+            int stack;
+            if (!v16read(off, in, &in->op[in->count - 1], &a) || !address(off, in, d, &ad, &stack)) return 0;
+            emit("%s(%s, %d, %s);\n", vst_fn(stack), ad.s, bytes, a.s);
+            return 1;
+        }
+        if (!vreg(d)) return 0;
+        if (in->count == 3) {
+            if (!v16read(off, in, &in->op[1], &a) || !v16read(off, in, &in->op[2], &b)) return 0;
+            emit("xv[%d] = %s(%s, %s);\n", d->reg, bytes == 4 ? "rc_v16_movss_rr" : "rc_v16_movsd_rr", a.s, b.s);
+            return 1;
+        }
+        const BbOp *src = &in->op[1];
+        if (src->type == OP_MEM) {
+            Str ad;
+            int stack;
+            if (!address(off, in, src, &ad, &stack)) return 0;
+            emit("xv[%d] = %s(%s, %d);\n", d->reg, vld_op_fn(off, in, src, stack), ad.s, bytes);
+            return 1;
+        }
+        if (!vreg(src)) return 0;
+        emit("xv[%d] = %s(xv[%d], xv[%d]);\n", d->reg, bytes == 4 ? "rc_v16_movss_rr" : "rc_v16_movsd_rr", d->reg, src->reg);
+        return 1;
+    }
+    case M(VADDPS): case M(VSUBPS): case M(VMULPS): case M(VDIVPS): case M(VMINPS): case M(VMAXPS):
+    case M(VADDSS): case M(VSUBSS): case M(VMULSS): case M(VDIVSS): case M(VMINSS): case M(VMAXSS):
+    case M(VADDPD): case M(VSUBPD): case M(VMULPD): case M(VDIVPD): case M(VMINPD): case M(VMAXPD):
+    case M(VADDSD): case M(VSUBSD): case M(VMULSD): case M(VDIVSD): case M(VMINSD): case M(VMAXSD): {
+        const char *name = ZydisMnemonicGetString((ZydisMnemonic)m) + 1;
+        const VOps o = vops3(in);
+        if (!v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
+        const Str rhs = str("rc_v16_%s(%s, %s)", name, a.s, b.s);
+        if (!v16write(off, in, o.dst, rhs.s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VANDPS): case M(VANDPD): case M(VPAND):
+    case M(VANDNPS): case M(VANDNPD): case M(VPANDN):
+    case M(VORPS): case M(VORPD): case M(VPOR):
+    case M(VXORPS): case M(VXORPD): case M(VPXOR): {
+        if ((m == M(VXORPS) || m == M(VXORPD) || m == M(VPXOR)) && is_vec_self_xor(in)) {
+            if (!v16write(off, in, &in->op[0], "rc_v16_zero()", &s)) return 0;
+            emit("%s\n", s.s);
+            return 1;
+        }
+        const VOps o = vops3(in);
+        if (!v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
+        const char *fn = (m == M(VANDPS) || m == M(VANDPD) || m == M(VPAND)) ? "rc_v16_and"
+                       : (m == M(VANDNPS) || m == M(VANDNPD) || m == M(VPANDN)) ? "rc_v16_andn"
+                       : (m == M(VORPS) || m == M(VORPD) || m == M(VPOR)) ? "rc_v16_or"
+                       : "rc_v16_xor";
+        if (!v16write(off, in, o.dst, str("%s(%s, %s)", fn, a.s, b.s).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VMOVSHDUP): case M(VMOVSLDUP): case M(VMOVDDUP): {
+        const char *fn = m == M(VMOVSHDUP) ? "rc_v16_movshdup" : m == M(VMOVSLDUP) ? "rc_v16_movsldup" : "rc_v16_movddup";
+        if (!v16read(off, in, &in->op[1], &a) || !v16write(off, in, &in->op[0], str("%s(%s)", fn, a.s).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VPADDD): case M(VPSUBD): case M(VPADDQ): case M(VPSUBQ):
+    case M(VPCMPEQB): case M(VPCMPEQD): case M(VPCMPEQQ): {
+        const VOps o = vops3(in);
+        if (!v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
+        const char *fn = m == M(VPADDD) ? "rc_v16_paddd" : m == M(VPSUBD) ? "rc_v16_psubd"
+                       : m == M(VPADDQ) ? "rc_v16_paddq" : m == M(VPSUBQ) ? "rc_v16_psubq"
+                       : m == M(VPCMPEQB) ? "rc_v16_pcmpeqb" : m == M(VPCMPEQD) ? "rc_v16_pcmpeqd"
+                       : "rc_v16_pcmpeqq";
+        if (!v16write(off, in, o.dst, str("%s(%s, %s)", fn, a.s, b.s).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VCMPPS): case M(VCMPPD): case M(VCMPSS): case M(VCMPSD): {
+        const VOps o = vops3(in);
+        if (!o.imm || !v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
+        const char *fn = m == M(VCMPPS) ? "rc_v16_cmpps" : m == M(VCMPPD) ? "rc_v16_cmppd"
+                       : m == M(VCMPSS) ? "rc_v16_cmpss" : "rc_v16_cmpsd";
+        if (!v16write(off, in, o.dst, str("%s(%s, %s, %d)", fn, a.s, b.s, (int)o.imm->disp & 31).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VCOMISS): case M(VUCOMISS): case M(VCOMISD): case M(VUCOMISD): {
+        const int dbl = m == M(VCOMISD) || m == M(VUCOMISD);
+        if (!v16read(off, in, &in->op[0], &a) || !v16read(off, in, &in->op[1], &b)) return 0;
+        emit("{ const rc_v4u a = %s, b = %s; fl = rc_comis(fl, %s(a)[0], %s(b)[0]); fk = FK_CPU; }\n",
+             a.s, b.s, dbl ? "rc_v16_as_d" : "rc_v16_as_f", dbl ? "rc_v16_as_d" : "rc_v16_as_f");
+        return 1;
+    }
+    case M(VSHUFPS): case M(VSHUFPD): {
+        const VOps o = vops3(in);
+        if (!o.imm || !v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
+        const char *fn = m == M(VSHUFPS) ? "rc_v16_shufps" : "rc_v16_shufpd";
+        if (!v16write(off, in, o.dst, str("%s(%s, %s, %d)", fn, a.s, b.s, (int)o.imm->disp & 0xff).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VPSHUFD): case M(VPERMILPS): {
+        if (m == M(VPERMILPS) && in->op[2].type != OP_IMM) return 0;
+        const VOps o = vops1(in);
+        if (!o.imm || !v16read(off, in, o.s2, &a)) return 0;
+        if (!v16write(off, in, o.dst, str("rc_v16_pshufd(%s, %d)", a.s, (int)o.imm->disp & 0xff).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VMOVMSKPS): case M(VMOVMSKPD): case M(VPMOVMSKB): {
+        if (!v16read(off, in, &in->op[1], &a)) return 0;
+        const char *fn = m == M(VMOVMSKPS) ? "rc_v16_movmskps" : m == M(VMOVMSKPD) ? "rc_v16_movmskpd" : "rc_v16_pmovmskb";
+        Str wr;
+        if (!write_op(off, in, &in->op[0], str("(uint64_t)%s(%s)", fn, a.s).s, &wr)) return 0;
+        emit("%s\n", wr.s);
+        return 1;
+    }
+    case M(VMOVHLPS): case M(VMOVLHPS): {
+        const VOps o = vops3(in);
+        if (!v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
+        const char *fn = m == M(VMOVHLPS) ? "rc_v16_movhlps" : "rc_v16_movlhps";
+        if (!v16write(off, in, o.dst, str("%s(%s, %s)", fn, a.s, b.s).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VUNPCKLPS): case M(VUNPCKHPS): case M(VUNPCKLPD): case M(VUNPCKHPD): {
+        const VOps o = vops3(in);
+        if (!v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
+        const char *fn = m == M(VUNPCKLPS) ? "rc_v16_unpcklps" : m == M(VUNPCKHPS) ? "rc_v16_unpckhps"
+                       : m == M(VUNPCKLPD) ? "rc_v16_unpcklpd" : "rc_v16_unpckhpd";
+        if (!v16write(off, in, o.dst, str("%s(%s, %s)", fn, a.s, b.s).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VMOVD): case M(VMOVQ): {
+        const BbOp *d = &in->op[0], *src = &in->op[1];
+        const int bytes = m == M(VMOVD) ? 4 : 8;
+        if (vreg(d)) {
+            if (gpr(src)) {
+                Str g;
+                if (!read_op(off, in, src, bytes, &g)) return 0;
+                emit("xv[%d] = %s;\n", d->reg,
+                     bytes == 4 ? str("(rc_v4u){(uint32_t)(%s), 0, 0, 0}", g.s).s
+                                : str("rc_v16_gpr(%s)", g.s).s);
+                return 1;
+            }
+            if (src->type == OP_MEM) {
+                Str ad;
+                int stack;
+                if (!address(off, in, src, &ad, &stack)) return 0;
+                emit("xv[%d] = %s(%s, %d);\n", d->reg, vld_op_fn(off, in, src, stack), ad.s, bytes);
+                return 1;
+            }
+            if (vreg(src)) {
+                emit("xv[%d] = %s;\n", d->reg,
+                     bytes == 4 ? str("(rc_v4u){xv[%d][0], 0, 0, 0}", src->reg).s
+                                : str("rc_v16_gpr(rc_v16_as_u64(xv[%d])[0])", src->reg).s);
+                return 1;
+            }
+            return 0;
+        }
+        if (!v16read(off, in, src, &a)) return 0;
+        if (d->type == OP_MEM) {
+            Str ad;
+            int stack;
+            if (!address(off, in, d, &ad, &stack)) return 0;
+            emit("%s(%s, %d, %s);\n", vst_fn(stack), ad.s, bytes, a.s);
+            return 1;
+        }
+        Str wr;
+        if (!write_op(off, in, d, bytes == 4 ? str("(%s)[0]", a.s).s : str("rc_v16_as_u64(%s)[0]", a.s).s, &wr)) return 0;
+        emit("%s\n", wr.s);
+        return 1;
+    }
+    case M(VDPPS): case M(VDPPD): {
+        const VOps o = vops3(in);
+        if (!o.imm || !v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
+        if (!v16write(off, in, o.dst, str("%s(%s, %s, %d)", m == M(VDPPS) ? "rc_v16_dpps" : "rc_v16_dppd", a.s, b.s, (int)o.imm->disp & 0xff).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VBLENDVPS): case M(VBLENDVPD): case M(VPBLENDVB): {
+        if (in->count < 4 || !v16read(off, in, &in->op[1], &a) || !v16read(off, in, &in->op[2], &b) ||
+            !v16read(off, in, &in->op[3], &mk)) return 0;
+        const char *fn = m == M(VBLENDVPS) ? "rc_v16_blendvps" : m == M(VBLENDVPD) ? "rc_v16_blendvpd" : "rc_v16_pblendvb";
+        if (!v16write(off, in, &in->op[0], str("%s(%s, %s, %s)", fn, a.s, b.s, mk.s).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VSQRTPS): case M(VSQRTPD): case M(VRCPPS): case M(VRSQRTPS): {
+        const VOps o = vops1(in);
+        if (o.imm || !v16read(off, in, o.s2, &a)) return 0;
+        const char *fn = m == M(VSQRTPS) ? "rc_v16_sqrtps" : m == M(VSQRTPD) ? "rc_v16_sqrtpd"
+                       : m == M(VRCPPS) ? "rc_v16_rcpps" : "rc_v16_rsqrtps";
+        if (!v16write(off, in, o.dst, str("%s(%s)", fn, a.s).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VSQRTSS): case M(VSQRTSD): case M(VRCPSS): case M(VRSQRTSS): {
+        const VOps o = vops3(in);
+        if (o.imm || !v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
+        const char *fn = m == M(VSQRTSS) ? "rc_v16_sqrtss" : m == M(VSQRTSD) ? "rc_v16_sqrtsd"
+                       : m == M(VRCPSS) ? "rc_v16_rcpss" : "rc_v16_rsqrtss";
+        if (!v16write(off, in, o.dst, str("%s(%s, %s)", fn, a.s, b.s).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VBROADCASTSS): case M(VBROADCASTSD): case M(VPBROADCASTD): case M(VPBROADCASTQ):
+    case M(VPBROADCASTB): case M(VPBROADCASTW): {
+        if (!v16read(off, in, &in->op[1], &a)) return 0;
+        const char *fn = (m == M(VBROADCASTSS) || m == M(VPBROADCASTD)) ? "rc_v16_bcast_d"
+                       : (m == M(VBROADCASTSD) || m == M(VPBROADCASTQ)) ? "rc_v16_bcast_q"
+                       : m == M(VPBROADCASTW) ? "rc_v16_bcast_w" : "rc_v16_bcast_b";
+        if (!v16write(off, in, &in->op[0], str("%s(%s)", fn, a.s).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VMOVLPS): case M(VMOVLPD): case M(VMOVHPS): case M(VMOVHPD): {
+        const int high = m == M(VMOVHPS) || m == M(VMOVHPD);
+        const BbOp *d = &in->op[0], *last = &in->op[in->count - 1];
+        Str ad;
+        int stack;
+        if (d->type == OP_MEM) {
+            if (!v16read(off, in, &in->op[1], &a) || !address(off, in, d, &ad, &stack)) return 0;
+            emit("%s(%s, 8, rc_v16_as_u64(%s)[%d]);\n", st_fn(stack), ad.s, a.s, high);
+            return 1;
+        }
+        if (!vreg(d) || last->type != OP_MEM || !v16read(off, in, in->count == 3 ? &in->op[1] : d, &a) ||
+            !address(off, in, last, &ad, &stack)) return 0;
+        emit("{ rc_v2u64 rr = rc_v16_as_u64(%s); rr[%d] = %s(%s, 8); xv[%d] = rc_v16_from_u64(rr); }\n",
+             a.s, high, ld_fn(stack, rip_ro(off, in, last)), ad.s, d->reg);
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
 static int translate_vector(uint64_t off, const BbInsn *in) {
+    if (use_v16 && translate_vector_v16(off, in)) return 1;
     const int m = in->mnemonic, w = vwidth(in);
     Str a, b, s;
     switch (m) {
@@ -2334,6 +2729,7 @@ static int jump_table(Function fn, const Insn *list, size_t n, uint64_t *work, s
         load->op[1].base != t || load->op[1].scale != 4 || load->op[1].index == 0xff || load->op[1].disp != 0) return 0;
     const int index = load->op[1].index;
     uint64_t table = 0, entries = 0;
+    int bound_verified = 0;
     int tr = t; /* the register the table's address was in: T, or what T was copied from */
     uint64_t best_cmp_off = 0, best_copy_off = 0, copy_entries = 0, fb_entries = 0;
     /* The bound: the valid cmp nearest the table load in address order, among the 96 instructions
@@ -2359,6 +2755,7 @@ static int jump_table(Function fn, const Insn *list, size_t n, uint64_t *work, s
                 if (valid && x->off >= best_cmp_off) {
                     best_cmp_off = x->off;
                     entries = cand;
+                    bound_verified = 1;
                 }
             }
         }
@@ -2421,7 +2818,7 @@ static int jump_table(Function fn, const Insn *list, size_t n, uint64_t *work, s
             if (valid) { best_copy_off = cmp_off; copy_entries = cand; }
         }
     }
-    if (!entries && copy_entries) entries = copy_entries;
+    if (!entries && copy_entries) { entries = copy_entries; bound_verified = 1; }
     if (!entries) entries = fb_entries ? fb_entries : fb_copy_entries;
     if (!table) { /* the lea hoisted out of a loop: the nearest one before the load, in address order */
         uint64_t best_off = 0;
@@ -2434,7 +2831,10 @@ static int jump_table(Function fn, const Insn *list, size_t n, uint64_t *work, s
             }
         }
     }
-    if (table && !entries) entries = table_bound(list, n, index, list[a - 1].off);
+    if (table && !entries) {
+        entries = table_bound(list, n, index, list[a - 1].off);
+        if (entries) bound_verified = 1;
+    }
     if (!table || !entries || entries > 4096) return 0;
     for (uint64_t e = 0; e < entries; ++e) {
         int32_t rel;
@@ -2448,6 +2848,13 @@ static int jump_table(Function fn, const Insn *list, size_t n, uint64_t *work, s
         table_targets[table_target_count++] = target;
         if (!seen[target - fn.offset]) work[(*pending)++] = target;
     }
+    if (bound_verified && is_ro_offset(table, 4 * entries)) {
+        if (jt_ro_load_count == jt_ro_load_cap) {
+            jt_ro_load_cap = jt_ro_load_cap ? jt_ro_load_cap * 2 : 64;
+            jt_ro_loads = realloc(jt_ro_loads, jt_ro_load_cap * sizeof(*jt_ro_loads));
+        }
+        jt_ro_loads[jt_ro_load_count++] = list[a - 1].off;
+    }
     return 1;
 }
 
@@ -2459,6 +2866,7 @@ static Insn *decode(Function fn, size_t *count) {
     uint64_t *work = malloc(work_capacity * sizeof(*work));
     size_t pending = 0;
     table_target_count = 0;
+    jt_ro_load_count = 0;
     computed_jump = 0;
     uint64_t *ind_jmps = NULL;
     size_t ind_jmp_count = 0;
@@ -2540,7 +2948,6 @@ static Insn *decode(Function fn, size_t *count) {
 
 /* Snippet mode (fuzzing, tests/fuzz_recomp.c): one instruction, then a return at its end. */
 /* BB_RECOMP_TRACE=1: a trace point before each instruction (replay --lockstep). */
-static int trace_points;
 static uint64_t snippet_line;
 
 static int by_offset(const void *a, const void *b) {
@@ -2552,14 +2959,14 @@ static int by_offset(const void *a, const void *b) {
 
 /* generate writes a function's instructions with the SPILL/RELOAD markers, then fills them in from
  * the text, with two analyses over the gotos between the instructions (registers as masks: r[n]
- * bits 0-15, xmm[n] bits 16-31):
+ * bits 0-15, xmm[n]/xv[n] bits 16-31):
  * - dirty (forward): the registers whose local may differ from the BbCpu's, written since the
  *   last RELOAD. A SPILL stores those.
  * - live (backward): the registers read before they are written again; a SPILL reads its dirty
  *   ones. A RELOAD loads those, and the entry; the others keep their value in the BbCpu only,
- *   until an instruction overwrites them whole (mov, movzx, movsx, lea, pop into a 32- or 64-bit
- *   register, its only mention). */
-enum { EV_USE, EV_WRITE, EV_KILL, EV_SPILL, EV_RELOAD, EV_RELOAD_IF, EV_GOTO, EV_DISPATCH };
+ *   until an instruction overwrites them whole. */
+#define CS_GPR_MASK ((1u << RBX) | (1u << RBP) | (1u << R12) | (1u << R13) | (1u << R14) | (1u << R15) | (1u << RSP))
+enum { EV_USE, EV_WRITE, EV_KILL, EV_SPILL, EV_RELOAD, EV_RELOAD_IF, EV_RELOAD_COLD_CS, EV_RELOAD_NOCS, EV_GOTO, EV_DISPATCH };
 typedef struct { int kind; uint32_t mask; uint64_t target; } SyncEvent;
 static SyncEvent *events;
 static size_t event_count, event_capacity;
@@ -2580,7 +2987,12 @@ static void sync_copy(FILE *o, uint32_t mask, int load) {
     for (int k = 0; k < 16; ++k)
         if (mask >> k & 1) fprintf(o, load ? " r[%d] = c->r[%d];" : " c->r[%d] = r[%d];", k, k);
     for (int k = 0; k < 16; ++k)
-        if (mask >> (16 + k) & 1) fprintf(o, load ? " xmm[%d] = c->v[%d];" : " c->v[%d] = xmm[%d];", k, k);
+        if (mask >> (16 + k) & 1) {
+            if (use_v16)
+                fprintf(o, load ? " xv[%d] = rc_v16_unpack(&c->v[%d]);" : " rc_v16_pack_zero(&c->v[%d], xv[%d]);", k, k);
+            else
+                fprintf(o, load ? " xmm[%d] = c->v[%d];" : " c->v[%d] = xmm[%d];", k, k);
+        }
 }
 
 /* A register index as generated code writes it (r[3], r[RSP]) at s, or -1. */
@@ -2611,7 +3023,7 @@ static void sync_scan(const char *s, size_t n, int kill, int self_xor, FILE *o, 
     const size_t first = event_count;
     const int kill_vec = kill >= 16;
     const int kill_reg = kill_vec ? (kill - 16) : kill;
-    int kill_mentions = 0, kill_saw_write = 0, kill_bad_ctrl = 0;
+    int kill_mentions = 0, kill_saw_write = 0, kill_bad_ctrl = 0, kill_saw_exit = 0;
     int kill_saw_flag_at = 0, kill_saw_nonflag_at = 0, kill_saw_qmark = 0, kill_saw_rmw = 0;
     int after_marker = 0;
     while (i < n) {
@@ -2641,7 +3053,12 @@ static void sync_scan(const char *s, size_t n, int kill, int self_xor, FILE *o, 
                 after_marker = 1;
                 continue;
             }
-            const int kind = s[i + 1] == 'S' ? EV_SPILL : s[i + 1] == 'R' ? EV_RELOAD : s[i + 1] == 'r' ? EV_RELOAD_IF : -1;
+            const int kind = s[i + 1] == 'S' ? EV_SPILL
+                           : s[i + 1] == 'R' ? EV_RELOAD
+                           : s[i + 1] == 'r' ? EV_RELOAD_IF
+                           : s[i + 1] == 'c' ? EV_RELOAD_COLD_CS
+                           : s[i + 1] == 'K' ? EV_RELOAD_NOCS
+                           : -1;
             if (kind < 0) {
                 fprintf(stderr, "bbrecomp: unknown sync marker @%c\n", s[i + 1]);
                 exit(1);
@@ -2664,14 +3081,16 @@ static void sync_scan(const char *s, size_t n, int kill, int self_xor, FILE *o, 
         size_t j = i;
         while (j < n && ident_char(s[j])) ++j;
         const size_t len = j - i;
-        const int vec = len == 3 && !memcmp(s + i, "xmm", 3);
+        const int vec = (len == 3 && !memcmp(s + i, "xmm", 3)) || (len == 2 && !memcmp(s + i, "xv", 2));
         if (o) {
         } else if (len == 2 && !memcmp(s + i, "if", 2)) {
             kill_bad_ctrl = 1;
         } else if (len == 3 && !memcmp(s + i, "api", 3)) {
             kill_bad_ctrl = 1;
+            kill_saw_exit = 1;
         } else if (len == 4 && !memcmp(s + i, "goto", 4)) {
             kill_bad_ctrl = 1;
+            kill_saw_exit = 1;
             size_t k = j;
             while (k < n && s[k] == ' ') ++k;
             if (k + 10 <= n && !memcmp(s + k, "L_dispatch", 10)) event(EV_DISPATCH, 0, 0);
@@ -2682,6 +3101,7 @@ static void sync_scan(const char *s, size_t n, int kill, int self_xor, FILE *o, 
             }
         } else if (len == 7 && !memcmp(s + i, "RC_VOUT", 7)) { /* trace points */
             kill_bad_ctrl = 1;
+            kill_saw_exit = 1;
             event(EV_USE, 0xffff0000u, 0);
         } else if ((vec || (len == 1 && s[i] == 'r')) && !(i && (s[i - 1] == '.' || s[i - 1] == '>'))) {
             if (j < n && s[j] == '[') {
@@ -2744,13 +3164,13 @@ static void sync_scan(const char *s, size_t n, int kill, int self_xor, FILE *o, 
         return;
     }
     int kill_ok = 0;
-    if (kill >= 0 && !kill_bad_ctrl && !kill_saw_nonflag_at) {
+    if (kill >= 0 && !kill_saw_nonflag_at) {
         if (kill_vec) {
-            kill_ok = kill_saw_write && !kill_saw_flag_at && !kill_saw_qmark && !kill_saw_rmw;
+            kill_ok = kill_saw_write && !kill_saw_flag_at && !kill_saw_exit && !kill_saw_rmw;
         } else if (self_xor) {
-            kill_ok = kill_saw_write && !kill_saw_qmark;
+            kill_ok = kill_saw_write && !kill_bad_ctrl && !kill_saw_qmark;
         } else {
-            kill_ok = (kill_mentions == 1) && kill_saw_write && !kill_saw_qmark && !kill_saw_flag_at;
+            kill_ok = (kill_mentions == 1) && kill_saw_write && !kill_bad_ctrl && !kill_saw_qmark && !kill_saw_flag_at;
         }
     }
     if (!kill_ok) {
@@ -3018,8 +3438,31 @@ static int has_any_mem_or_effect(const char *s, size_t len) {
         "rc_ld(", "rc_lds(", "rc_ld_plain(", "rc_ld_ro(", "rc_ld_stack(",
         "rc_st(", "rc_sts(", "rc_st_plain(", "rc_st_stack(",
         "rc_vld(", "rc_vld_plain(", "rc_vld_ro(", "rc_vld_live(",
-        "rc_vst(", "rc_vst_plain(",
-        "rc_cas(", "rc_tsc(", "bb_fence", "__atomic", "__sync",
+        "rc_vst(", "rc_vst_plain(", "rc_vst_st(",
+        "rc_v16_ld(", "rc_v16_ld_plain(", "rc_v16_ld_ro(", "rc_v16_ld_live(",
+        "rc_v16_st(", "rc_v16_st_plain(", "rc_v16_st_st(",
+        "rc_cas(", "rc_tsc(", "bb_fence", "rc_fence", "__atomic", "__sync",
+        "api->", "fn(c)", "c->", "goto ", "if (", "switch",
+        "volatile", "__asm", "rc_wcslen", "rc_wmemcmp", "rc_wcscmp", "rc_wcschr", "rc_wcsrchr"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        const char *p = find_word(s, len, bad[i]);
+        if (p) return 1;
+    }
+    return 0;
+}
+
+/* True iff the emitted instruction contains no shared memory access, fence, atomic, call,
+ * control flow, or opaque effect (private stack and immutable .rodata accesses are allowed). */
+static int has_shared_mem_or_effect(const char *s, size_t len) {
+    static const char *const bad[] = {
+        "rc_ld(", "rc_lds(", "rc_ld_plain(",
+        "rc_st(", "rc_sts(", "rc_st_plain(",
+        "rc_vld(", "rc_vld_plain(", "rc_vld_live(",
+        "rc_vst(", "rc_vst_plain(", "rc_vst_st(",
+        "rc_v16_ld(", "rc_v16_ld_plain(", "rc_v16_ld_live(",
+        "rc_v16_st(", "rc_v16_st_plain(", "rc_v16_st_st(",
+        "rc_cas(", "rc_tsc(", "bb_fence", "rc_fence", "__atomic", "__sync",
         "api->", "fn(c)", "c->", "goto ", "if (", "switch",
         "volatile", "__asm", "rc_wcslen", "rc_wmemcmp", "rc_wcscmp", "rc_wcschr", "rc_wcsrchr"
     };
@@ -3054,61 +3497,77 @@ static int is_vop_16_or_32(const char *call_start, size_t rem, const char *fn_na
     return 0;
 }
 
-static int is_single_ordered_vld16(const char *s, size_t len, size_t *out_off) {
-    const char *p = find_word(s, len, "rc_vld(");
+static int is_single_ordered_vld16(const char *s, size_t len, size_t *out_off, int *out_is_v16) {
+    const char *fn = "rc_vld(";
+    int is_v16 = 0;
+    const char *p = find_word(s, len, fn);
+    if (!p) { fn = "rc_v16_ld("; is_v16 = 1; p = find_word(s, len, fn); }
     if (!p) return 0;
+    const size_t flen = strlen(fn);
     const size_t off = (size_t)(p - s);
-    if (find_word(p + 7, len - off - 7, "rc_vld(")) return 0;
-    if (!is_vop_16_or_32(p, len - off, "rc_vld(", 0)) return 0;
-    /* Reject any other memory op, fence, call, or control flow inside instruction i. */
+    if (find_word(p + flen, len - off - flen, fn)) return 0;
+    if (!is_vop_16_or_32(p, len - off, fn, 0)) return 0;
     static const char *const other[] = {
-        "rc_ld(", "rc_lds(", "rc_ld_plain(", "rc_ld_ro(", "rc_ld_stack(",
-        "rc_st(", "rc_sts(", "rc_st_plain(", "rc_st_stack(",
-        "rc_vld_plain(", "rc_vld_ro(", "rc_vld_live(",
-        "rc_vst(", "rc_vst_plain(",
-        "rc_cas(", "rc_tsc(", "bb_fence", "__atomic", "__sync",
-        "api->", "fn(c)", "c->", "goto ", "if (", "switch", "volatile", "__asm"
+        "rc_ld(", "rc_lds(", "rc_ld_plain(",
+        "rc_st(", "rc_sts(", "rc_st_plain(",
+        "rc_vld_plain(", "rc_vld_live(",
+        "rc_vst(", "rc_vst_plain(", "rc_vst_st(",
+        "rc_v16_ld_plain(", "rc_v16_ld_live(",
+        "rc_v16_st(", "rc_v16_st_plain(", "rc_v16_st_st(",
+        "rc_cas(", "rc_tsc(", "bb_fence", "rc_fence", "__atomic", "__sync",
+        "api->", "fn(c)", "c->", "goto ", "if (", "switch", "volatile", "__asm",
+        "rc_wcslen", "rc_wmemcmp", "rc_wcscmp", "rc_wcschr", "rc_wcsrchr"
     };
     for (size_t k = 0; k < sizeof(other) / sizeof(other[0]); ++k)
         if (find_word(s, len, other[k])) return 0;
     *out_off = off;
+    if (out_is_v16) *out_is_v16 = is_v16;
     return 1;
 }
 
-static int is_single_ordered_vst16(const char *s, size_t len, size_t *out_off) {
-    const char *p = find_word(s, len, "rc_vst(");
+static int is_single_ordered_vst16(const char *s, size_t len, size_t *out_off, int *out_is_v16) {
+    const char *fn = "rc_vst(";
+    int is_v16 = 0;
+    const char *p = find_word(s, len, fn);
+    if (!p) { fn = "rc_v16_st("; is_v16 = 1; p = find_word(s, len, fn); }
     if (!p) return 0;
+    const size_t flen = strlen(fn);
     const size_t off = (size_t)(p - s);
-    if (find_word(p + 7, len - off - 7, "rc_vst(")) return 0;
-    if (!is_vop_16_or_32(p, len - off, "rc_vst(", 1)) return 0;
+    if (find_word(p + flen, len - off - flen, fn)) return 0;
+    if (!is_vop_16_or_32(p, len - off, fn, 1)) return 0;
     static const char *const other[] = {
-        "rc_ld(", "rc_lds(", "rc_ld_plain(", "rc_ld_ro(", "rc_ld_stack(",
-        "rc_st(", "rc_sts(", "rc_st_plain(", "rc_st_stack(",
-        "rc_vld(", "rc_vld_plain(", "rc_vld_ro(", "rc_vld_live(",
-        "rc_vst_plain(",
-        "rc_cas(", "rc_tsc(", "bb_fence", "__atomic", "__sync",
-        "api->", "fn(c)", "c->", "goto ", "if (", "switch", "volatile", "__asm"
+        "rc_ld(", "rc_lds(", "rc_ld_plain(",
+        "rc_st(", "rc_sts(", "rc_st_plain(",
+        "rc_vld(", "rc_vld_plain(", "rc_vld_live(",
+        "rc_vst_plain(", "rc_vst_st(",
+        "rc_v16_ld(", "rc_v16_ld_plain(", "rc_v16_ld_live(",
+        "rc_v16_st_plain(", "rc_v16_st_st(",
+        "rc_cas(", "rc_tsc(", "bb_fence", "rc_fence", "__atomic", "__sync",
+        "api->", "fn(c)", "c->", "goto ", "if (", "switch", "volatile", "__asm",
+        "rc_wcslen", "rc_wmemcmp", "rc_wcscmp", "rc_wcschr", "rc_wcsrchr"
     };
     for (size_t k = 0; k < sizeof(other) / sizeof(other[0]); ++k)
         if (find_word(s, len, other[k])) return 0;
     *out_off = off;
+    if (out_is_v16) *out_is_v16 = is_v16;
     return 1;
 }
 
 static void ro_base_invalidate_from_c(const char *s, size_t len, const BbInsn *in) {
     if (has_any_mem_or_effect(s, len)) {
-        /* Only calls/control-flow/effects wipe all bases; ordinary loads/stores only kill written regs. */
         static const char *const wipe[] = {
             "api->", "fn(c)", "goto ", "if (", "switch", "rc_tsc(", "rc_cas(", "__atomic", "__sync",
             "volatile", "__asm", "rc_wcslen", "rc_wmemcmp", "rc_wcscmp", "rc_wcschr", "rc_wcsrchr"
         };
         for (size_t k = 0; k < sizeof(wipe) / sizeof(wipe[0]); ++k) {
-            if (find_word(s, len, wipe[k])) { ro_base_mask = 0; return; }
+            if (find_word(s, len, wipe[k])) { ro_base_mask = 0; guard_ptr_mask = 0; return; }
         }
     }
     const int kill = sync_kill(in);
-    if (kill >= 0 && kill < 16) ro_base_mask &= ~(1u << kill);
-    /* Also scan emitted C for any GPR assignment r[N] = / r[NAME] = / compound assignment. */
+    if (kill >= 0 && kill < 16) {
+        ro_base_mask &= ~(1u << kill);
+        guard_ptr_mask &= ~(1u << kill);
+    }
     for (size_t i = 0; i + 4 < len; ++i) {
         if (s[i] != 'r' || s[i + 1] != '[') continue;
         if (i > 0 && is_ident_char((unsigned char)s[i - 1])) continue;
@@ -3125,6 +3584,14 @@ static void ro_base_invalidate_from_c(const char *s, size_t len, const BbInsn *i
         else if (j + 3 <= len && memcmp(s + j, "RBP", 3) == 0) { reg = RBP; j += 3; }
         else if (j + 3 <= len && memcmp(s + j, "RSI", 3) == 0) { reg = RSI; j += 3; }
         else if (j + 3 <= len && memcmp(s + j, "RDI", 3) == 0) { reg = RDI; j += 3; }
+        else if (j + 3 <= len && memcmp(s + j, "R10", 3) == 0) { reg = R10; j += 3; }
+        else if (j + 3 <= len && memcmp(s + j, "R11", 3) == 0) { reg = R11; j += 3; }
+        else if (j + 3 <= len && memcmp(s + j, "R12", 3) == 0) { reg = R12; j += 3; }
+        else if (j + 3 <= len && memcmp(s + j, "R13", 3) == 0) { reg = R13; j += 3; }
+        else if (j + 3 <= len && memcmp(s + j, "R14", 3) == 0) { reg = R14; j += 3; }
+        else if (j + 3 <= len && memcmp(s + j, "R15", 3) == 0) { reg = R15; j += 3; }
+        else if (j + 2 <= len && memcmp(s + j, "R8", 2) == 0) { reg = R8; j += 2; }
+        else if (j + 2 <= len && memcmp(s + j, "R9", 2) == 0) { reg = R9; j += 2; }
         if (reg < 0 || reg >= 16 || j >= len || s[j] != ']') continue;
         ++j;
         while (j < len && s[j] == ' ') ++j;
@@ -3137,8 +3604,67 @@ static void ro_base_invalidate_from_c(const char *s, size_t len, const BbInsn *i
                                          (s[j] == '|' && s[j + 1] == '=') ||
                                          (s[j] == '^' && s[j + 1] == '='))))) {
             ro_base_mask &= ~(1u << reg);
+            guard_ptr_mask &= ~(1u << reg);
         }
     }
+}
+
+static int bbrecomp_has_cs_verified(uint64_t target) {
+    if (!cs_verified || !recompiled) return 0;
+    const uint64_t *found = bsearch(&target, recompiled, function_count, sizeof(*recompiled), by_offset);
+    return found ? cs_verified[(size_t)(found - recompiled)] : 0;
+}
+
+static uint8_t bbrecomp_callee_noescape(uint64_t target, void *ctx) {
+    (void)ctx;
+    const char *name = import_name(target);
+    if (name) {
+        if (!strcmp(name, "memcpy") || !strcmp(name, "memmove")) return 0x07u | TSO_CALLEE_RET_ARG0;
+        if (!strcmp(name, "memset")) return 0x05u | TSO_CALLEE_RET_ARG0;
+        if (!strcmp(name, "memcmp") || !strcmp(name, "wmemcmp")) return 0x07u;
+        if (!strcmp(name, "wcscmp")) return 0x03u;
+        if (!strcmp(name, "strlen") || !strcmp(name, "wcslen") ||
+            !strcmp(name, "modff") || !strcmp(name, "modf")) return 0x01u;
+        return 0;
+    }
+    if (!param_noescape || !recompiled) return 0;
+    const uint64_t *found = bsearch(&target, recompiled, function_count, sizeof(*recompiled), by_offset);
+    return found ? param_noescape[(size_t)(found - recompiled)] : 0;
+}
+
+static int is_vec_256_or_nonvex_insn(const BbInsn *in) {
+    const int m = in->mnemonic;
+    if (in->vl > 16) return 1;
+    if (m == M(VINSERTF128) || m == M(VINSERTI128) ||
+        m == M(VEXTRACTF128) || m == M(VEXTRACTI128) ||
+        m == M(VPERM2F128) || m == M(VPERM2I128) ||
+        m == M(VBROADCASTF128) || m == M(VZEROUPPER) || m == M(VZEROALL))
+        return 1;
+    int touches_vec = 0;
+    for (int k = 0; k < 5 && k < in->count; ++k) {
+        const BbOp *op = &in->op[k];
+        if (op->type == OP_REG && op->kind == RK_VEC) {
+            touches_vec = 1;
+            if (op->size > 16) return 1;
+        }
+        if (op->type == OP_MEM && op->size > 16) return 1;
+    }
+    if (!in->vex && (touches_vec ||
+                     m == M(MASKMOVDQU) || m == M(BLENDVPS) || m == M(BLENDVPD) || m == M(PBLENDVB) ||
+                     m == M(LDMXCSR) || m == M(STMXCSR)))
+        return 1;
+    if (m == M(VMASKMOVDQU)) return 1;
+    return 0;
+}
+
+static int has_vec_256_or_nonvex(const Insn *list, size_t count,
+                                 const ActivePatch *patches, size_t patch_count) {
+    for (size_t i = 0; i < count; ++i)
+        if (is_vec_256_or_nonvex_insn(&list[i].in)) return 1;
+    for (size_t p = 0; p < patch_count; ++p)
+        for (size_t k = 0; k < patches[p].count; ++k)
+            if (is_vec_256_or_nonvex_insn(&patches[p].insns[k].in)) return 1;
+    return 0;
 }
 
 static void generate(Function fn, uint64_t *stats) {
@@ -3227,13 +3753,17 @@ static void generate(Function fn, uint64_t *stats) {
             for (size_t i = 0; i < count; ++i)
                 if (no_return(list[i].off, &list[i].in)) noret_calls[i] = 1;
         }
-        func_tso_stack = analyze_stack_frame_ex(list, count, targets, target_count, tsp,
+        func_tso_stack = analyze_stack_frame_ip(list, count, targets, target_count, tsp,
                                                 active_patch_count, computed_jump, f.start, f.end,
-                                                noret_calls, 0);
+                                                noret_calls, 0, bbrecomp_callee_noescape, NULL);
     } else {
         func_tso_stack = (TsoStackInfo){0};
     }
-    if (!snippet_mode) { if (func_ordered) ++ordered_funcs; else ++relaxed_funcs; }
+    use_v16 = v16_enabled && !trace_points && !has_vec_256_or_nonvex(list, count, active_patches, active_patch_count);
+    if (!snippet_mode) {
+        if (func_ordered) ++ordered_funcs; else ++relaxed_funcs;
+        if (use_v16) ++v16_funcs; else ++bbvec_funcs;
+    }
     /* Vector registers in locals: the ones the instructions name (non-VEX blendv reads xmm0). */
     vused = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -3296,22 +3826,24 @@ static void generate(Function fn, uint64_t *stats) {
             memset(is_interp, 0, count ? count : 1);
             memset(has_patch, 0, count ? count : 1);
             fseek(out, body, SEEK_SET);
-            func_tso_stack = analyze_stack_frame_ex(list, count, targets, target_count, tsp,
+            func_tso_stack = analyze_stack_frame_ip(list, count, targets, target_count, tsp,
                                                     active_patch_count, computed_jump, f.start, f.end,
-                                                    noret_calls, 1);
+                                                    noret_calls, 1, bbrecomp_callee_noescape, NULL);
         }
         ro_base_mask = 0;
+        guard_ptr_mask = 0;
         for (size_t i = 0; i < count; ++i) {
             const Insn *x = &list[i];
             starts[i] = ftell(out) - body;
             const int at_target = bsearch(&x->off, targets, target_count, sizeof(*targets), by_offset) != NULL;
-            if (at_target) { emit("L_%" PRIx64 ": ", x->off); ro_base_mask = 0; }
+            if (at_target) { emit("L_%" PRIx64 ": ", x->off); ro_base_mask = 0; guard_ptr_mask = 0; }
             if (trace_points) emit("RC_VOUT c->flags = fl; api->trace(0x%" PRIx64 ", r, c); ", x->off);
             for (size_t ap_i = 0; ap_i < active_patch_count; ++ap_i) {
                 const ActivePatch *ap = &active_patches[ap_i];
                 if (ap->start_idx != i) continue;
                 has_patch[i] = 1;
-                ro_base_mask = 0; /* patch bodies do not track register writes */
+                ro_base_mask = 0;
+                guard_ptr_mask = 0; /* patch bodies do not track register writes */
                 const long pmark = ftell(out);
                 const uint64_t pend = ap->patch->offset + ap->patch->size;
                 /* Every byte of the patch is compared: variants at one offset may share their first
@@ -3353,7 +3885,7 @@ static void generate(Function fn, uint64_t *stats) {
                 ? tso_is_callee_save_insn(func_tso_stack, list, count, i, tsp, active_patch_count,
                                           targets, target_count, f.start, f.end)
                 : 0;
-            if (has_patch[i]) ro_base_mask = 0;
+            if (has_patch[i]) { ro_base_mask = 0; guard_ptr_mask = 0; }
             const long insn_c_start = ftell(out);
             if (translate(f, x->off, &x->in, stats)) {
                 if (pending_redir_site) record_live_site(pending_redir_site >> 8, (uint8_t)(pending_redir_site & 0xffu));
@@ -3363,6 +3895,7 @@ static void generate(Function fn, uint64_t *stats) {
                     const size_t c_len = (size_t)(insn_c_end - insn_c_start);
                     if (has_patch[i]) {
                         ro_base_mask = 0;
+                        guard_ptr_mask = 0;
                     } else if (x->in.mnemonic == M(LEA) && x->in.count >= 2 &&
                                x->in.op[0].type == OP_REG && x->in.op[0].kind == RK_GPR && x->in.op[0].size == 8 &&
                                x->in.op[0].reg < 16 && x->in.op[1].type == OP_AGEN &&
@@ -3370,7 +3903,17 @@ static void generate(Function fn, uint64_t *stats) {
                                !is_redirect_site(x->off, NULL)) {
                         ro_base_off[x->in.op[0].reg] = x->off + x->in.length + (uint64_t)x->in.op[1].disp;
                         ro_base_mask |= 1u << x->in.op[0].reg;
-                    } else if (ro_base_mask && c_len > 0) {
+                        guard_ptr_mask &= ~(1u << x->in.op[0].reg);
+                    } else if (tso_stack && has_stack_chk_guard_got &&
+                               x->in.mnemonic == M(MOV) && x->in.count >= 2 &&
+                               x->in.op[0].type == OP_REG && x->in.op[0].kind == RK_GPR && x->in.op[0].size == 8 &&
+                               x->in.op[0].reg < 16 && x->in.op[1].type == OP_MEM && x->in.op[1].size == 8 &&
+                               x->in.op[1].base == 0xfe && x->in.op[1].index == 0xff && !x->in.op[1].segment &&
+                               !is_redirect_site(x->off, NULL) &&
+                               x->off + x->in.length + (uint64_t)x->in.op[1].disp == stack_chk_guard_got) {
+                        guard_ptr_mask |= 1u << x->in.op[0].reg;
+                        ro_base_mask &= ~(1u << x->in.op[0].reg);
+                    } else if ((ro_base_mask || guard_ptr_mask) && c_len > 0) {
                         char *tmp = malloc(c_len + 1);
                         fseek(out, insn_c_start, SEEK_SET);
                         if (fread(tmp, 1, c_len, out) == c_len) {
@@ -3378,6 +3921,7 @@ static void generate(Function fn, uint64_t *stats) {
                             ro_base_invalidate_from_c(tmp, c_len, &x->in);
                         } else {
                             ro_base_mask = 0;
+                            guard_ptr_mask = 0;
                         }
                         fseek(out, insn_c_end, SEEK_SET);
                         free(tmp);
@@ -3388,16 +3932,18 @@ static void generate(Function fn, uint64_t *stats) {
                 fseek(out, mark, SEEK_SET); /* what a translation wrote before it gave up */
                 is_interp[i] = 1;
                 ro_base_mask = 0;
+                guard_ptr_mask = 0;
                 emit_interp(x->off, &x->in, 0);
                 emit("\n");
             }
             current_cs_priv = 0;
             const uint64_t next = x->off + x->in.length;
             const int to = falls_to(list, count, i, f);
-            if (to == 1) { emit("goto L_%" PRIx64 "; /* not the next one in address order */\n", next); ro_base_mask = 0; }
-            else if (to == 2) { emit("{ dn = B + 0x%" PRIx64 "ull; goto L_dispatch; }\n", next); ro_base_mask = 0; }
+            if (to == 1) { emit("goto L_%" PRIx64 "; /* not the next one in address order */\n", next); ro_base_mask = 0; guard_ptr_mask = 0; }
+            else if (to == 2) { emit("{ dn = B + 0x%" PRIx64 "ull; goto L_dispatch; }\n", next); ro_base_mask = 0; guard_ptr_mask = 0; }
         }
         ro_base_mask = 0;
+        guard_ptr_mask = 0;
         starts[count] = ftell(out) - body;
         text = malloc((size_t)starts[count] + 1);
         fseek(out, body, SEEK_SET);
@@ -3435,66 +3981,6 @@ static void generate(Function fn, uint64_t *stats) {
     }
     unsigned char *is_case = malloc(count); /* L_dispatch's cases */
     for (size_t i = 0; i < count; ++i) is_case[i] = bsearch(&list[i].off, targets, target_count, sizeof(*targets), by_offset) != NULL;
-    /* Dirty sets at each instruction's start (the entry clean), to a fixed point; L_dispatch takes
-     * its set to every case and to the exit. The set at each SPILL goes in mask[]. */
-    uint32_t *mask = calloc(evs[count] + 1, sizeof(*mask));
-    uint32_t *dirty_in = calloc(count + 1, sizeof(*dirty_in)), dispatch = 0;
-    for (int changed = 1; changed;) {
-        changed = 0;
-        for (size_t i = 0; i < count; ++i) {
-            uint32_t dirty = dirty_in[i];
-            for (size_t e = evs[i]; e < evs[i + 1]; ++e) {
-                const SyncEvent *v = &events[e];
-                if (v->kind == EV_WRITE) dirty |= v->mask;
-                else if (v->kind == EV_SPILL) mask[e] = dirty;
-                else if (v->kind == EV_RELOAD) dirty = 0;
-                else if (v->kind == EV_DISPATCH) dispatch |= dirty;
-                else if (v->kind == EV_GOTO && (dirty_in[v->target] | dirty) != dirty_in[v->target]) {
-                    dirty_in[v->target] |= dirty;
-                    changed = 1;
-                }
-            }
-            if ((dirty_in[i + 1] | dirty) != dirty_in[i + 1]) { dirty_in[i + 1] |= dirty; changed = 1; }
-        }
-        for (size_t i = 0; i < count; ++i)
-            if (is_case[i] && (dirty_in[i] | dispatch) != dirty_in[i]) { dirty_in[i] |= dispatch; changed = 1; }
-    }
-    const uint32_t dirty_out = dispatch | dirty_in[count]; /* L_dispatch's default, past the end */
-    const uint32_t end_out = snippet_mode ? dirty_in[count] : dirty_out;
-    /* Live sets at each instruction's start, to a fixed point; the exits read their dirty
-     * registers and RSP. The set after each RELOAD goes in mask[]. */
-    uint32_t *live_in = calloc(count + 1, sizeof(*live_in)), live_dispatch = 0;
-    live_in[count] = end_out | 1u << RSP;
-    for (int changed = 1; changed;) {
-        changed = 0;
-        uint32_t cases = dirty_out | 1u << RSP;
-        for (size_t i = 0; i < count; ++i) cases |= is_case[i] ? live_in[i] : 0;
-        if (cases != live_dispatch) { live_dispatch = cases; changed = 1; }
-        for (size_t i = count; i-- > 0;) {
-            uint32_t live = live_in[i + 1];
-            for (size_t e = evs[i + 1]; e-- > evs[i];) {
-                const SyncEvent *v = &events[e];
-                if (v->kind == EV_USE) live |= v->mask;
-                else if (v->kind == EV_KILL) live &= ~v->mask;
-                else if (v->kind == EV_SPILL) live |= mask[e];
-                else if (v->kind == EV_RELOAD) { mask[e] = live; live = 0; }
-                else if (v->kind == EV_RELOAD_IF) mask[e] = live;
-                else if (v->kind == EV_GOTO) live |= live_in[v->target];
-                else if (v->kind == EV_DISPATCH) live |= live_dispatch;
-            }
-            if ((live_in[i] | live) != live_in[i]) { live_in[i] |= live; changed = 1; }
-        }
-    }
-    uint32_t entry = live_in[0] | 1u << RSP; /* entry_rsp */
-    for (size_t e = evs[count]; e < event_count; ++e) entry |= events[e].mask;
-    emit("    const RcApi *const api = rc;\n");
-    emit("    const uint64_t B = api->image_base;\n");
-    if (!snippet_mode && base) emit("    __builtin_assume((B & 4095) == 0);\n");
-    emit("    uint64_t r[16];\n    BbVec xmm[16];\n   ");
-    sync_copy(out, entry, 1);
-    emit("\n    int fk = FK_CPU, fz = 8, fcf = 0;\n    uint64_t fa = 0, fb = 0, fr = 0, dn = 0, fl = c->flags;\n");
-    emit("    const uint64_t entry_rsp = r[RSP];\n");
-    emit("    (void)fa; (void)fb; (void)fr; (void)fz; (void)fcf; (void)entry_rsp; (void)dn; (void)fl;\n");
     /* Dead-flag elimination: backward arithmetic flag liveness over the decoded CFG. */
     uint8_t *drop_flags = calloc(count ? count : 1, 1);
     if (dead_flags_enabled && !snippet_mode && !trace_points && count) {
@@ -3531,12 +4017,14 @@ static void generate(Function fn, uint64_t *stats) {
         free(flive_in);
         free(flive_out);
     }
-    /* Intra-basic-block 16/32-byte vector barrier coalescing: when an ordered rc_vld(16|32) is
-     * followed only by pure register-only ops and then an ordered rc_vst(16|32) (no intervening
-     * memory op, fence, call, branch, label, or patch), emit rc_vld_plain + ACQ_REL fence +
-     * rc_vst_plain, eliminating the strictly redundant dmb ishld before dmb ish. */
+    /* Intra-basic-block 16/32-byte vector barrier coalescing (allowing private stack and
+     * immutable .rodata accesses between load and store), followed by store-store downgrading
+     * (dmb ishst) when a 16/32B ordered vector store is strictly preceded in straight-line code
+     * by a full store barrier (dmb ish) with zero intervening shared loads/effects. */
     uint8_t *vld_coal = calloc(count ? count : 1, 1);
     uint8_t *vst_coal = calloc(count ? count : 1, 1);
+    uint8_t *vst_st_opt = calloc(count ? count : 1, 1);
+    uint8_t *v_is_v16 = calloc(count ? count : 1, 1);
     size_t *vld_pos = calloc(count ? count : 1, sizeof(*vld_pos));
     size_t *vst_pos = calloc(count ? count : 1, sizeof(*vst_pos));
     if (!snippet_mode && !trace_points && func_ordered && count >= 2) {
@@ -3545,62 +4033,314 @@ static void generate(Function fn, uint64_t *stats) {
             const char *si = text + starts[i];
             const size_t li = (size_t)(starts[i + 1] - starts[i]);
             size_t loff = 0;
-            if (!is_single_ordered_vld16(si, li, &loff)) continue;
+            int lv16 = 0;
+            if (!is_single_ordered_vld16(si, li, &loff, &lv16)) continue;
             for (size_t j = i + 1; j < count; ++j) {
                 if (is_case[j] || is_interp[j] || has_patch[j]) break;
                 if (list[j - 1].off + list[j - 1].in.length != list[j].off) break;
                 const char *sj = text + starts[j];
                 const size_t lj = (size_t)(starts[j + 1] - starts[j]);
                 size_t soff = 0;
-                if (is_single_ordered_vst16(sj, lj, &soff)) {
+                int sv16 = 0;
+                if (is_single_ordered_vst16(sj, lj, &soff, &sv16)) {
                     vld_coal[i] = 1;
                     vld_pos[i] = loff;
+                    v_is_v16[i] = (uint8_t)lv16;
                     vst_coal[j] = 1;
                     vst_pos[j] = soff;
+                    v_is_v16[j] = (uint8_t)sv16;
                     ++vld_vst_coalesced;
                     i = j;
                     break;
                 }
                 if (falls_to(list, count, j, f) != 0) break;
-                if (has_any_mem_or_effect(sj, lj)) break;
+                if (has_shared_mem_or_effect(sj, lj)) break;
+            }
+        }
+        int have_full_vst_barrier = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (is_case[i] || is_interp[i] || has_patch[i] ||
+                (i > 0 && list[i - 1].off + list[i - 1].in.length != list[i].off))
+                have_full_vst_barrier = 0;
+            const char *si = text + starts[i];
+            const size_t li = (size_t)(starts[i + 1] - starts[i]);
+            size_t soff = 0;
+            int sv16 = 0;
+            if (vst_coal[i]) {
+                have_full_vst_barrier = 1;
+            } else if (!vld_coal[i] && is_single_ordered_vst16(si, li, &soff, &sv16)) {
+                if (have_full_vst_barrier) {
+                    vst_st_opt[i] = 1;
+                    vst_pos[i] = soff;
+                    v_is_v16[i] = (uint8_t)sv16;
+                    ++vst_st_downgraded;
+                } else {
+                    have_full_vst_barrier = 1;
+                }
+            } else if (has_shared_mem_or_effect(si, li)) {
+                have_full_vst_barrier = 0;
+            }
+            if (falls_to(list, count, i, f) != 0) have_full_vst_barrier = 0;
+        }
+    }
+    /* Short early-exit RET block cloning: clone straight-line 1..8 instruction RET blocks shared
+     * by >= 2 incoming edges into out-of-line L_clone_<id>: blocks before L_dispatch so early
+     * exits do not inherit dirty vector registers from the main body and force dead entry loads. */
+    typedef struct { size_t start, len, node_base; } CloneBlock;
+    typedef struct { size_t insn_idx; uint64_t orig_target; int clone_id; } CloneSite;
+    enum { MAX_RET_CLONE_LEN = 8, MAX_RET_CLONES = 16 };
+    CloneBlock clones[MAX_RET_CLONES];
+    CloneSite clone_sites[MAX_RET_CLONES];
+    size_t clone_count = 0, clone_site_count = 0, clone_nodes_total = 0;
+    if (!snippet_mode && !trace_points && count >= 2) {
+        size_t *in_edges = calloc(count, sizeof(*in_edges));
+        for (size_t i = 0; i < count; ++i) {
+            if (!has_patch[i] && falls_to(list, count, i, f) == 0 && i + 1 < count) ++in_edges[i + 1];
+            for (size_t e = evs[i]; e < evs[i + 1]; ++e)
+                if (events[e].kind == EV_GOTO && events[e].target < count) ++in_edges[events[e].target];
+        }
+        for (size_t i = 0; i < count && clone_count < MAX_RET_CLONES; ++i) {
+            if (has_patch[i] || is_interp[i]) continue;
+            for (size_t e = evs[i]; e < evs[i + 1] && clone_count < MAX_RET_CLONES; ++e) {
+                if (events[e].kind != EV_GOTO) continue;
+                const size_t t = (size_t)events[e].target;
+                if (t >= count || in_edges[t] < 2) continue;
+                /* Check if t begins a straight-line 1..MAX_RET_CLONE_LEN block ending in RET. */
+                size_t rlen = 0;
+                for (size_t k = 0; k < MAX_RET_CLONE_LEN && t + k < count; ++k) {
+                    const size_t idx = t + k;
+                    if (k > 0 && (is_case[idx] || list[idx - 1].off + list[idx - 1].in.length != list[idx].off)) break;
+                    if (is_interp[idx] || has_patch[idx] || vld_coal[idx] || vst_coal[idx] || vst_st_opt[idx]) break;
+                    const char *sk = text + starts[idx];
+                    const size_t lk = (size_t)(starts[idx + 1] - starts[idx]);
+                    if (find_word(sk, lk, "goto ") || find_word(sk, lk, "api->") || find_word(sk, lk, "L_dispatch")) break;
+                    const int mn = list[idx].in.mnemonic;
+                    if (mn == M(RET)) { rlen = k + 1; break; }
+                    if (mn == M(CALL) || mn == M(JMP) || (cc_of(mn) >= 0 && cc_of(mn) < 16)) break;
+                    if (falls_to(list, count, idx, f) != 0) break;
+                }
+                if (!rlen) continue;
+                const int cid = (int)clone_count;
+                clones[clone_count] = (CloneBlock){t, rlen, count + clone_nodes_total};
+                clone_sites[clone_site_count++] = (CloneSite){i, list[t].off, cid};
+                ++clone_count;
+                clone_nodes_total += rlen;
+                ++ret_blocks_cloned;
+            }
+        }
+        free(in_edges);
+    }
+    const size_t total_nodes = count + clone_nodes_total;
+    size_t *node_evs = malloc((total_nodes + 1) * sizeof(*node_evs));
+    uint8_t *node_falls_next = calloc(total_nodes ? total_nodes : 1, 1);
+    for (size_t i = 0; i < count; ++i) {
+        node_evs[i] = evs[i];
+        node_falls_next[i] = (uint8_t)(has_patch[i] || falls_to(list, count, i, f) == 0);
+    }
+    /* Re-scan cloned RET block instructions as fresh event nodes and redirect jump sites. */
+    for (size_t c = 0; c < clone_count; ++c) {
+        const CloneBlock *cb = &clones[c];
+        for (size_t k = 0; k < cb->len; ++k) {
+            const size_t orig = cb->start + k;
+            const size_t node = cb->node_base + k;
+            node_evs[node] = event_count;
+            const char *seg = text + starts[orig];
+            size_t seg_len = (size_t)(starts[orig + 1] - starts[orig]);
+            if (k == 0 && seg_len > 2 && seg[0] == 'L' && seg[1] == '_') {
+                const char *colon = memchr(seg, ':', seg_len);
+                if (colon) {
+                    size_t skip = (size_t)(colon - seg) + 1;
+                    while (skip < seg_len && seg[skip] == ' ') ++skip;
+                    seg += skip;
+                    seg_len -= skip;
+                }
+            }
+            int self_xor = 0;
+            const int kill = sync_kill_ex(&list[orig].in, 0, 0, &self_xor);
+            sync_scan(seg, seg_len, kill, self_xor, NULL, 0);
+            node_falls_next[node] = (uint8_t)(k + 1 < cb->len);
+        }
+    }
+    node_evs[total_nodes] = event_count;
+    for (size_t s = 0; s < clone_site_count; ++s) {
+        const CloneSite *cs = &clone_sites[s];
+        const CloneBlock *cb = &clones[cs->clone_id];
+        for (size_t e = node_evs[cs->insn_idx]; e < node_evs[cs->insn_idx + 1]; ++e) {
+            if (events[e].kind == EV_GOTO && events[e].target == cb->start) {
+                events[e].target = cb->node_base;
+                break;
             }
         }
     }
+    /* Dirty sets at each node's start (the entry clean), to a fixed point; L_dispatch takes
+     * its set to every case and to the exit. The set at each SPILL goes in mask[]. */
+    uint32_t *mask = calloc(node_evs[total_nodes] + 1, sizeof(*mask));
+    uint32_t *dirty_in = calloc(total_nodes + 1, sizeof(*dirty_in)), dispatch = 0;
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (size_t i = 0; i < total_nodes; ++i) {
+            uint32_t dirty = dirty_in[i];
+            for (size_t e = node_evs[i]; e < node_evs[i + 1]; ++e) {
+                const SyncEvent *v = &events[e];
+                if (v->kind == EV_WRITE) dirty |= v->mask;
+                else if (v->kind == EV_SPILL) mask[e] = dirty;
+                else if (v->kind == EV_RELOAD || v->kind == EV_RELOAD_NOCS) dirty = 0;
+                else if (v->kind == EV_DISPATCH) dispatch |= dirty;
+                else if (v->kind == EV_GOTO && (dirty_in[v->target] | dirty) != dirty_in[v->target]) {
+                    dirty_in[v->target] |= dirty;
+                    changed = 1;
+                }
+            }
+            if (node_falls_next[i] && (dirty_in[i + 1] | dirty) != dirty_in[i + 1]) {
+                dirty_in[i + 1] |= dirty;
+                changed = 1;
+            }
+        }
+        for (size_t i = 0; i < count; ++i)
+            if (is_case[i] && (dirty_in[i] | dispatch) != dirty_in[i]) { dirty_in[i] |= dispatch; changed = 1; }
+    }
+    const uint32_t dirty_out = dispatch | dirty_in[count]; /* L_dispatch's default, past the end */
+    const uint32_t end_out = snippet_mode ? dirty_in[count] : dirty_out;
+    /* Live sets at each node's start, to a fixed point; the exits read their dirty registers
+     * and RSP. The set after each RELOAD goes in mask[]. */
+    uint32_t *live_in = calloc(total_nodes + 1, sizeof(*live_in)), live_dispatch = 0;
+    live_in[count] = end_out | 1u << RSP;
+    for (int changed = 1; changed;) {
+        changed = 0;
+        uint32_t cases = dirty_out | 1u << RSP;
+        for (size_t i = 0; i < count; ++i) cases |= is_case[i] ? live_in[i] : 0;
+        if (cases != live_dispatch) { live_dispatch = cases; changed = 1; }
+        for (size_t i = total_nodes; i-- > 0;) {
+            uint32_t live = node_falls_next[i] ? live_in[i + 1] : 0;
+            for (size_t e = node_evs[i + 1]; e-- > node_evs[i];) {
+                const SyncEvent *v = &events[e];
+                if (v->kind == EV_USE) live |= v->mask;
+                else if (v->kind == EV_KILL) live &= ~v->mask;
+                else if (v->kind == EV_SPILL) live |= mask[e];
+                else if (v->kind == EV_RELOAD) { mask[e] = live; live = 0; }
+                else if (v->kind == EV_RELOAD_IF) mask[e] = live;
+                else if (v->kind == EV_RELOAD_NOCS) { mask[e] = live & ~CS_GPR_MASK; live &= CS_GPR_MASK; }
+                else if (v->kind == EV_RELOAD_COLD_CS) { mask[e] = live & CS_GPR_MASK; }
+                else if (v->kind == EV_GOTO) live |= live_in[v->target];
+                else if (v->kind == EV_DISPATCH) live |= live_dispatch;
+            }
+            if ((live_in[i] | live) != live_in[i]) { live_in[i] |= live; changed = 1; }
+        }
+    }
+    uint32_t entry = live_in[0] | 1u << RSP; /* entry_rsp */
+    for (size_t e = node_evs[total_nodes]; e < event_count; ++e) entry |= events[e].mask;
+    emit("    const RcApi *const api = rc;\n");
+    emit("    const uint64_t B = api->image_base;\n");
+    if (!snippet_mode && base) emit("    __builtin_assume((B & 4095) == 0);\n");
+    emit("    uint64_t r[16];\n");
+    if (vused) emit(use_v16 ? "    rc_v4u xv[16];\n" : "    BbVec xmm[16];\n");
+    emit("   ");
+    sync_copy(out, entry, 1);
+    emit("\n    int fk = FK_CPU, fz = 8, fcf = 0;\n    uint64_t fa = 0, fb = 0, fr = 0, dn = 0, fl = c->flags;\n");
+    emit("    const uint64_t entry_rsp = r[RSP];\n");
+    emit("    (void)fa; (void)fb; (void)fr; (void)fz; (void)fcf; (void)entry_rsp; (void)dn; (void)fl;\n");
     /* The text with the copies: the masks of the markers in order. */
     size_t markers = 0;
-    for (size_t e = 0; e < evs[count]; ++e)
-        if (events[e].kind == EV_SPILL || events[e].kind == EV_RELOAD || events[e].kind == EV_RELOAD_IF) mask[markers++] = mask[e];
+    for (size_t e = 0; e < node_evs[total_nodes]; ++e) {
+        const int ek = events[e].kind;
+        if (ek == EV_SPILL || ek == EV_RELOAD || ek == EV_RELOAD_IF ||
+            ek == EV_RELOAD_COLD_CS || ek == EV_RELOAD_NOCS) mask[markers++] = mask[e];
+    }
     marker_masks = mask;
     marker_next = 0;
     for (size_t i = 0; i < count; ++i) {
         const char *seg = text + starts[i];
         const size_t seg_len = (size_t)(starts[i + 1] - starts[i]);
+        char *cloned_buf = NULL;
+        for (size_t s = 0; s < clone_site_count; ++s) {
+            if (clone_sites[s].insn_idx != i) continue;
+            const char *base_s = cloned_buf ? cloned_buf : seg;
+            const size_t base_l = cloned_buf ? strlen(cloned_buf) : seg_len;
+            char needle[32], repl[32];
+            const int nlen = snprintf(needle, sizeof(needle), "goto L_%" PRIx64 ";", clone_sites[s].orig_target);
+            const int rlen = snprintf(repl, sizeof(repl), "goto L_clone_%d;", clone_sites[s].clone_id);
+            const char *hit = find_word(base_s, base_l, needle);
+            if (hit) {
+                const size_t off = (size_t)(hit - base_s);
+                const size_t new_l = base_l - (size_t)nlen + (size_t)rlen;
+                char *nb = malloc(new_l + 1);
+                memcpy(nb, base_s, off);
+                memcpy(nb + off, repl, (size_t)rlen);
+                memcpy(nb + off + (size_t)rlen, base_s + off + (size_t)nlen, base_l - off - (size_t)nlen);
+                nb[new_l] = '\0';
+                free(cloned_buf);
+                cloned_buf = nb;
+            }
+        }
+        const char *cur_seg = cloned_buf ? cloned_buf : seg;
+        const size_t cur_len = cloned_buf ? strlen(cloned_buf) : seg_len;
         if (vld_coal[i]) {
             const size_t p = vld_pos[i];
-            const size_t nlen = seg_len + 6; /* "rc_vld(" -> "rc_vld_plain(" */
+            const char *from = v_is_v16[i] ? "rc_v16_ld(" : "rc_vld(";
+            const char *to = v_is_v16[i] ? "rc_v16_ld_plain(" : "rc_vld_plain(";
+            const size_t fl = strlen(from), tl = strlen(to);
+            const size_t nlen = cur_len - fl + tl;
             char *buf = malloc(nlen);
-            memcpy(buf, seg, p);
-            memcpy(buf + p, "rc_vld_plain(", 13);
-            memcpy(buf + p + 13, seg + p + 7, seg_len - p - 7);
+            memcpy(buf, cur_seg, p);
+            memcpy(buf + p, to, tl);
+            memcpy(buf + p + tl, cur_seg + p + fl, cur_len - p - fl);
             sync_scan(buf, nlen, -1, 0, out, drop_flags[i]);
             free(buf);
         } else if (vst_coal[i]) {
             const size_t p = vst_pos[i];
-            const char *rep = "__atomic_thread_fence(__ATOMIC_ACQ_REL); rc_vst_plain(";
-            const size_t rlen = strlen(rep);
-            const size_t nlen = seg_len - 7 + rlen;
+            const char *from = v_is_v16[i] ? "rc_v16_st(" : "rc_vst(";
+            const char *to = v_is_v16[i] ? "__atomic_thread_fence(__ATOMIC_ACQ_REL); rc_v16_st_plain("
+                                         : "__atomic_thread_fence(__ATOMIC_ACQ_REL); rc_vst_plain(";
+            const size_t fl = strlen(from), tl = strlen(to);
+            const size_t nlen = cur_len - fl + tl;
             char *buf = malloc(nlen);
-            memcpy(buf, seg, p);
-            memcpy(buf + p, rep, rlen);
-            memcpy(buf + p + rlen, seg + p + 7, seg_len - p - 7);
+            memcpy(buf, cur_seg, p);
+            memcpy(buf + p, to, tl);
+            memcpy(buf + p + tl, cur_seg + p + fl, cur_len - p - fl);
+            sync_scan(buf, nlen, -1, 0, out, drop_flags[i]);
+            free(buf);
+        } else if (vst_st_opt[i]) {
+            const size_t p = vst_pos[i];
+            const char *from = v_is_v16[i] ? "rc_v16_st(" : "rc_vst(";
+            const char *to = v_is_v16[i] ? "rc_v16_st_st(" : "rc_vst_st(";
+            const size_t fl = strlen(from), tl = strlen(to);
+            const size_t nlen = cur_len - fl + tl;
+            char *buf = malloc(nlen);
+            memcpy(buf, cur_seg, p);
+            memcpy(buf + p, to, tl);
+            memcpy(buf + p + tl, cur_seg + p + fl, cur_len - p - fl);
             sync_scan(buf, nlen, -1, 0, out, drop_flags[i]);
             free(buf);
         } else {
-            sync_scan(seg, seg_len, -1, 0, out, drop_flags[i]);
+            sync_scan(cur_seg, cur_len, -1, 0, out, drop_flags[i]);
+        }
+        free(cloned_buf);
+    }
+    for (size_t c = 0; c < clone_count; ++c) {
+        const CloneBlock *cb = &clones[c];
+        emit("L_clone_%zu:\n", c);
+        for (size_t k = 0; k < cb->len; ++k) {
+            const size_t orig = cb->start + k;
+            const char *seg = text + starts[orig];
+            size_t seg_len = (size_t)(starts[orig + 1] - starts[orig]);
+            if (k == 0 && seg_len > 2 && seg[0] == 'L' && seg[1] == '_') {
+                const char *colon = memchr(seg, ':', seg_len);
+                if (colon) {
+                    size_t skip = (size_t)(colon - seg) + 1;
+                    while (skip < seg_len && seg[skip] == ' ') ++skip;
+                    seg += skip;
+                    seg_len -= skip;
+                }
+            }
+            sync_scan(seg, seg_len, -1, 0, out, drop_flags[orig]);
         }
     }
+    free(node_falls_next);
+    free(node_evs);
     free(vld_coal);
     free(vst_coal);
+    free(vst_st_opt);
+    free(v_is_v16);
     free(vld_pos);
     free(vst_pos);
     free(drop_flags);
@@ -3688,6 +4428,10 @@ static int snippets(const char *encodings, const char *path) {
 }
 
 int main(int argc, char **argv) {
+    {
+        const char *v16_env = getenv("BB_RECOMP_V16");
+        v16_enabled = !(v16_env && v16_env[0] == '0');
+    }
     if (argc == 4 && !strcmp(argv[1], "--snippets")) return snippets(argv[2], argv[3]);
     if (argc < 5) {
         fprintf(stderr, "usage: %s ELF FUNCTIONS_TSV OUT.c OFFSET...\n", argv[0]);
@@ -3802,6 +4546,395 @@ int main(int argc, char **argv) {
     function_count = unique;
     recompiled = malloc(function_count * sizeof(*recompiled));
     for (size_t i = 0; i < function_count; ++i) recompiled[i] = functions[i].offset;
+    /* Interprocedural pre-pass (single decode per function):
+     * 1) Verified callee-saved GPR preservation ({rbx, rbp, r12..r15, rsp}) across direct fn(c)
+     *    calls via greatest fixed point elimination over the verified call graph.
+     * 2) Bottom-up 3-round 6-bit param_noescape[fn] summaries over verified non-patched decoded
+     *    functions (plus known-pure direct import allowlist) for BB_RECOMP_TSO=stack. */
+    if (!snippet_mode && !trace_points && function_count) {
+        cs_verified = calloc(function_count, 1);
+        param_noescape = calloc(function_count, 1);
+        size_t *cs_edge_start = calloc(function_count, sizeof(*cs_edge_start));
+        size_t *cs_edge_end = calloc(function_count, sizeof(*cs_edge_end));
+        size_t *cs_edges = NULL;
+        size_t cs_edge_count = 0, cs_edge_cap = 0;
+        typedef struct {
+            size_t fn_idx;
+            Insn *list;
+            size_t count;
+            uint8_t *noret;
+            int fp_candidate;
+            uint64_t callee_saved_bytes;
+            size_t pro_push_end;
+        } NeCand;
+        NeCand *ne_cands = NULL;
+        size_t ne_cand_count = 0, ne_cand_cap = 0;
+        static const int ne_arg_regs[6] = { RDI, RSI, RDX, RCX, R8, R9 };
+        for (size_t fi = 0; fi < function_count; ++fi) {
+            const Function fn = functions[fi];
+            const Range f = {fn.offset, fn.offset + fn.size};
+            int has_ov_patch = 0;
+            for (size_t p = 0; p < live_patch_count; ++p) {
+                if (live_patches[p].offset < f.end && live_patches[p].offset + live_patches[p].size > f.start) {
+                    has_ov_patch = 1;
+                    break;
+                }
+            }
+            if (has_ov_patch) continue;
+            size_t count = 0;
+            Insn *list = decode(fn, &count);
+            if (!count) { free(list); continue; }
+            /* Build sorted branch-target list for prologue/epilogue verification. */
+            uint64_t *targets = malloc((count + 1 + table_target_count) * sizeof(*targets));
+            size_t target_count = 0;
+            targets[target_count++] = f.start;
+            for (size_t i = 0; i < table_target_count; ++i) targets[target_count++] = table_targets[i];
+            for (size_t i = 0; i < count; ++i) {
+                const BbInsn *in = &list[i].in;
+                const int cc = cc_of(in->mnemonic);
+                if (((cc >= 0 && cc < 16) || in->mnemonic == M(JMP)) && in->op[0].type == OP_IMM) {
+                    const uint64_t t = list[i].off + (uint64_t)in->op[0].disp;
+                    if (t >= f.start && t < f.end) targets[target_count++] = t;
+                }
+            }
+            qsort(targets, target_count, sizeof(*targets), by_offset);
+            uint8_t *noret = calloc(count, 1);
+            for (size_t i = 0; i < count; ++i)
+                if (no_return(list[i].off, &list[i].in)) noret[i] = 1;
+
+            /* ---- Callee-saved GPR preservation local check ---- */
+            if (!computed_jump) {
+                int fp_cand = count >= 2 &&
+                              list[0].in.mnemonic == M(PUSH) && list[0].in.count >= 1 &&
+                              tso_is_reg(&list[0].in.op[0], RBP) && list[0].in.op[0].size == 8 &&
+                              list[1].in.mnemonic == M(MOV) && list[1].in.count >= 2 &&
+                              tso_is_reg(&list[1].in.op[0], RBP) && tso_is_reg(&list[1].in.op[1], RSP) &&
+                              list[1].in.op[0].size == 8 && list[1].in.op[1].size == 8 &&
+                              !tso_has_target(targets, target_count, list[1].off);
+                int saved_regs[8];
+                size_t nsaved = 0, pro_push_end = 0, pro_end = 0;
+                uint32_t saved_mask = 0;
+                uint64_t cs_bytes = 0, pro_depth = 0;
+                int saw_and_align = 0;
+                int pro_ok = 1;
+                size_t pi = 0;
+                if (fp_cand) {
+                    saved_regs[nsaved++] = RBP;
+                    saved_mask |= 1u << RBP;
+                    pro_push_end = 2;
+                    pro_end = 2;
+                    pi = 2;
+                }
+                for (; pi < count; ++pi) {
+                    if (pi > 0 && list[pi - 1].off + list[pi - 1].in.length != list[pi].off) break;
+                    if (pi > 0 && tso_has_target(targets, target_count, list[pi].off)) break;
+                    const BbInsn *in = &list[pi].in;
+                    if (in->mnemonic == M(NOP)) { pro_push_end = pi + 1; pro_end = pi + 1; continue; }
+                    if (in->mnemonic == M(PUSH) && in->count >= 1 && tso_is_gpr64(&in->op[0])) {
+                        const int reg = in->op[0].reg;
+                        if (!(CS_GPR_MASK & (1u << reg)) || reg == RSP || (saved_mask & (1u << reg)) || nsaved >= 8) {
+                            pro_ok = 0;
+                            break;
+                        }
+                        saved_regs[nsaved++] = reg;
+                        saved_mask |= 1u << reg;
+                        cs_bytes += 8;
+                        pro_push_end = pi + 1;
+                        pro_end = pi + 1;
+                        continue;
+                    }
+                    break;
+                }
+                if (pro_ok) {
+                    for (size_t i = pro_push_end; i < count; ++i) {
+                        if (i > 0 && list[i - 1].off + list[i - 1].in.length != list[i].off) break;
+                        if (i > 0 && tso_has_target(targets, target_count, list[i].off)) break;
+                        const BbInsn *in = &list[i].in;
+                        if (in->mnemonic == M(NOP)) { pro_end = i + 1; continue; }
+                        if (fp_cand && !saw_and_align && in->mnemonic == M(AND) && in->count >= 2 &&
+                            tso_is_reg(&in->op[0], RSP) && in->op[0].size == 8 &&
+                            in->op[1].type == OP_IMM && in->op[1].disp <= -16 && in->op[1].disp >= -4096 &&
+                            ((uint64_t)(-in->op[1].disp) & ((uint64_t)(-in->op[1].disp) - 1)) == 0) {
+                            saw_and_align = 1;
+                            pro_end = i + 1;
+                            continue;
+                        }
+                        if (in->mnemonic == M(SUB) && in->count >= 2 && tso_is_reg(&in->op[0], RSP) &&
+                            in->op[0].size == 8 && in->op[1].type == OP_IMM && in->op[1].disp > 0 &&
+                            in->op[1].disp <= 0x100000) {
+                            pro_depth = (uint64_t)in->op[1].disp;
+                            pro_end = i + 1;
+                            break;
+                        }
+                        break;
+                    }
+                }
+                if (pro_ok) {
+                    uint8_t *in_epi = calloc(count, 1);
+                    int local_ok = 1;
+                    cs_edge_start[fi] = cs_edge_count;
+                    for (size_t i = 0; i < count && local_ok; ++i) {
+                        const BbInsn *in = &list[i].in;
+                        const int mn = in->mnemonic;
+                        const int is_out_jmp = tso_is_out_of_func_jmp(list[i].off, in, f.start, f.end);
+                        if (mn == M(RET) || is_out_jmp) {
+                            if (mn == M(RET) && in->count > 0 && in->op[0].type == OP_IMM && in->op[0].disp != 0) {
+                                local_ok = 0;
+                                break;
+                            }
+                            if (is_out_jmp) {
+                                const uint64_t tgt = list[i].off + (uint64_t)in->op[0].disp;
+                                const uint64_t *found = bsearch(&tgt, recompiled, function_count, sizeof(*recompiled), by_offset);
+                                if (!found) { local_ok = 0; break; }
+                                if (cs_edge_count == cs_edge_cap) {
+                                    cs_edge_cap = cs_edge_cap ? cs_edge_cap * 2 : 4096;
+                                    cs_edges = realloc(cs_edges, cs_edge_cap * sizeof(*cs_edges));
+                                }
+                                cs_edges[cs_edge_count++] = (size_t)(found - recompiled);
+                            }
+                            /* Verify exact reverse-order pop sequence and rsp restoration before exit. */
+                            size_t cur = i;
+                            size_t matched = 0;
+                            int used_leave = 0;
+                            while (matched < nsaved && cur > 0) {
+                                --cur;
+                                if (list[cur].off + list[cur].in.length != list[cur + 1].off) { local_ok = 0; break; }
+                                if (tso_has_target(targets, target_count, list[cur + 1].off)) { local_ok = 0; break; }
+                                const BbInsn *pk = &list[cur].in;
+                                if (pk->mnemonic == M(NOP)) { in_epi[cur] = 1; continue; }
+                                if (pk->mnemonic == M(LEAVE) && fp_cand && matched == 0 && nsaved == 1 &&
+                                    saved_regs[0] == RBP) {
+                                    in_epi[cur] = 1;
+                                    used_leave = 1;
+                                    matched = 1;
+                                    break;
+                                }
+                                if (pk->mnemonic == M(POP) && pk->count >= 1 && tso_is_gpr64(&pk->op[0]) &&
+                                    pk->op[0].reg == saved_regs[matched]) {
+                                    in_epi[cur] = 1;
+                                    ++matched;
+                                    continue;
+                                }
+                                local_ok = 0;
+                                break;
+                            }
+                            if (!local_ok || matched != nsaved) { local_ok = 0; break; }
+                            if (!used_leave && (pro_depth > 0 || saw_and_align)) {
+                                int rsp_restored = 0;
+                                while (cur > 0) {
+                                    --cur;
+                                    if (list[cur].off + list[cur].in.length != list[cur + 1].off) break;
+                                    if (tso_has_target(targets, target_count, list[cur + 1].off)) break;
+                                    const BbInsn *pk = &list[cur].in;
+                                    if (pk->mnemonic == M(NOP)) { in_epi[cur] = 1; continue; }
+                                    if (!saw_and_align && pro_depth > 0 && pk->mnemonic == M(ADD) &&
+                                        pk->count >= 2 && tso_is_reg(&pk->op[0], RSP) && pk->op[0].size == 8 &&
+                                        pk->op[1].type == OP_IMM && (uint64_t)pk->op[1].disp == pro_depth) {
+                                        in_epi[cur] = 1;
+                                        rsp_restored = 1;
+                                        break;
+                                    }
+                                    if (fp_cand && pk->mnemonic == M(MOV) && pk->count >= 2 &&
+                                        tso_is_reg(&pk->op[0], RSP) && tso_is_reg(&pk->op[1], RBP) &&
+                                        pk->op[0].size == 8 && pk->op[1].size == 8 && cs_bytes == 0) {
+                                        in_epi[cur] = 1;
+                                        rsp_restored = 1;
+                                        break;
+                                    }
+                                    if (fp_cand && tso_is_lea_rsp_rbp_cs(pk, cs_bytes)) {
+                                        in_epi[cur] = 1;
+                                        rsp_restored = 1;
+                                        break;
+                                    }
+                                    break;
+                                }
+                                if (!rsp_restored) { local_ok = 0; break; }
+                            }
+                        }
+                    }
+                    for (size_t i = 0; i < count && local_ok; ++i) {
+                        const BbInsn *in = &list[i].in;
+                        const int mn = in->mnemonic;
+                        if (tso_is_dangerous_insn(in) || mn == M(INVALID) || mn == M(CPUID) ||
+                            mn == M(SYSCALL) || mn == M(INT) || mn == M(INT3) ||
+                            mn == M(PUSHF) || mn == M(PUSHFD) || mn == M(PUSHFQ) ||
+                            mn == M(POPF) || mn == M(POPFD) || mn == M(POPFQ) ||
+                            mn == M(IRET) || mn == M(IRETD) || mn == M(IRETQ)) {
+                            local_ok = 0;
+                            break;
+                        }
+                        if (mn == M(UD2) || mn == M(HLT) || mn == M(RET) ||
+                            tso_is_out_of_func_jmp(list[i].off, in, f.start, f.end))
+                            continue;
+                        if (mn == M(CALL)) {
+                            if (noret[i]) continue;
+                            if (in->count < 1 || in->op[0].type != OP_IMM) { local_ok = 0; break; }
+                            const uint64_t tgt = list[i].off + (uint64_t)in->op[0].disp;
+                            if (direct_import_kind(import_name(tgt)) != DI_NONE) continue;
+                            const uint64_t *found = bsearch(&tgt, recompiled, function_count, sizeof(*recompiled), by_offset);
+                            if (!found) { local_ok = 0; break; }
+                            if (cs_edge_count == cs_edge_cap) {
+                                cs_edge_cap = cs_edge_cap ? cs_edge_cap * 2 : 4096;
+                                cs_edges = realloc(cs_edges, cs_edge_cap * sizeof(*cs_edges));
+                            }
+                            cs_edges[cs_edge_count++] = (size_t)(found - recompiled);
+                            continue;
+                        }
+                        if (i < pro_end || in_epi[i]) continue;
+                        if (mn == M(PUSH) || mn == M(POP) || mn == M(LEAVE)) { local_ok = 0; break; }
+                        if (mn == M(CMP) || mn == M(TEST) || mn == M(BT) || mn == M(NOP) ||
+                            mn == M(ENDBR64) || mn == M(PAUSE))
+                            continue;
+                        const uint32_t unsaved_cs = (uint32_t)CS_GPR_MASK & ~saved_mask;
+                        if (mn == M(XCHG) || mn == M(XADD)) {
+                            for (int k = 0; k < in->count && k < 2; ++k) {
+                                if (gpr(&in->op[k]) && (unsaved_cs & (1u << in->op[k].reg))) {
+                                    local_ok = 0;
+                                    break;
+                                }
+                                if (gpr(&in->op[k]) && fp_cand && in->op[k].reg == RBP) {
+                                    local_ok = 0;
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        if (mn == M(MULX)) {
+                            for (int k = 0; k < in->count && k < 2; ++k) {
+                                if (gpr(&in->op[k]) && (unsaved_cs & (1u << in->op[k].reg))) {
+                                    local_ok = 0;
+                                    break;
+                                }
+                                if (gpr(&in->op[k]) && fp_cand && in->op[k].reg == RBP) {
+                                    local_ok = 0;
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        if (in->count >= 1 && gpr(&in->op[0]) && (unsaved_cs & (1u << in->op[0].reg))) {
+                            local_ok = 0;
+                            break;
+                        }
+                        if (in->count >= 1 && gpr(&in->op[0]) && in->op[0].reg == RBP && fp_cand) {
+                            local_ok = 0;
+                            break;
+                        }
+                    }
+                    free(in_epi);
+                    cs_edge_end[fi] = cs_edge_count;
+                    if (local_ok) cs_verified[fi] = 1;
+                    else cs_edge_end[fi] = cs_edge_start[fi];
+                }
+            }
+
+            /* ---- Collect candidate for interprocedural param_noescape ---- */
+            if (!computed_jump && count <= 4096) {
+                int has_bad = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    const BbInsn *in = &list[i].in;
+                    if (tso_is_dangerous_insn(in) || in->mnemonic == M(INVALID) ||
+                        (in->mnemonic == M(JMP) && in->count >= 1 && in->op[0].type != OP_IMM)) {
+                        has_bad = 1;
+                        break;
+                    }
+                }
+                if (!has_bad) {
+                    int fp_cand = count >= 2 &&
+                                  list[0].in.mnemonic == M(PUSH) && list[0].in.count >= 1 &&
+                                  tso_is_reg(&list[0].in.op[0], RBP) && list[0].in.op[0].size == 8 &&
+                                  list[1].in.mnemonic == M(MOV) && list[1].in.count >= 2 &&
+                                  tso_is_reg(&list[1].in.op[0], RBP) && tso_is_reg(&list[1].in.op[1], RSP) &&
+                                  list[1].in.op[0].size == 8 && list[1].in.op[1].size == 8 &&
+                                  !tso_has_target(targets, target_count, list[1].off);
+                    size_t pro_push_end = fp_cand ? 2 : 0;
+                    uint64_t cs_bytes = 0;
+                    for (size_t pi = pro_push_end; pi < count; ++pi) {
+                        if (pi > 0 && list[pi - 1].off + list[pi - 1].in.length != list[pi].off) break;
+                        if (pi > 0 && tso_has_target(targets, target_count, list[pi].off)) break;
+                        const BbInsn *in = &list[pi].in;
+                        if (in->mnemonic == M(NOP)) { pro_push_end = pi + 1; continue; }
+                        if (in->mnemonic == M(PUSH) && in->count >= 1 && tso_is_gpr64(&in->op[0]) &&
+                            in->op[0].reg != RSP) {
+                            cs_bytes += 8;
+                            pro_push_end = pi + 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (ne_cand_count == ne_cand_cap) {
+                        ne_cand_cap = ne_cand_cap ? ne_cand_cap * 2 : 4096;
+                        ne_cands = realloc(ne_cands, ne_cand_cap * sizeof(*ne_cands));
+                    }
+                    ne_cands[ne_cand_count++] = (NeCand){fi, list, count, noret, fp_cand, cs_bytes, pro_push_end};
+                    free(targets);
+                    continue; /* keep list & noret for 3-round propagation */
+                }
+            }
+            free(noret);
+            free(targets);
+            free(list);
+        }
+        /* Greatest fixed point elimination for cs_verified[]. */
+        for (int changed = 1; changed;) {
+            changed = 0;
+            for (size_t fi = 0; fi < function_count; ++fi) {
+                if (!cs_verified[fi]) continue;
+                for (size_t e = cs_edge_start[fi]; e < cs_edge_end[fi]; ++e) {
+                    if (!cs_verified[cs_edges[e]]) {
+                        cs_verified[fi] = 0;
+                        changed = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        for (size_t fi = 0; fi < function_count; ++fi)
+            if (cs_verified[fi]) ++cs_verified_funcs;
+        free(cs_edge_start);
+        free(cs_edge_end);
+        free(cs_edges);
+
+        /* 3-round bottom-up least fixed point for param_noescape[]. */
+        if (tso_stack && ne_cand_count) {
+            uint8_t *next_ne = calloc(function_count, 1);
+            for (int round = 0; round < 3; ++round) {
+                int any_new = 0;
+                memcpy(next_ne, param_noescape, function_count);
+                for (size_t ci = 0; ci < ne_cand_count; ++ci) {
+                    const NeCand *nc = &ne_cands[ci];
+                    const Function fn = functions[nc->fn_idx];
+                    uint8_t mask = next_ne[nc->fn_idx];
+                    if (mask == 0x3fu) continue;
+                    for (int a = 0; a < 6; ++a) {
+                        if (mask & (1u << a)) continue;
+                        if (tso_taint_non_escaping(nc->list, nc->count, nc->fp_candidate,
+                                                   nc->callee_saved_bytes, nc->pro_push_end,
+                                                   fn.offset, fn.offset + fn.size, nc->noret,
+                                                   NULL, (uint16_t)(1u << ne_arg_regs[a]),
+                                                   bbrecomp_callee_noescape, NULL)) {
+                            mask |= (uint8_t)(1u << a);
+                            any_new = 1;
+                        }
+                    }
+                    next_ne[nc->fn_idx] = mask;
+                }
+                memcpy(param_noescape, next_ne, function_count);
+                if (!any_new) break;
+            }
+            for (size_t fi = 0; fi < function_count; ++fi)
+                if (param_noescape[fi]) ++noescape_fn_count;
+            free(next_ne);
+        }
+        for (size_t ci = 0; ci < ne_cand_count; ++ci) {
+            free(ne_cands[ci].list);
+            free(ne_cands[ci].noret);
+        }
+        free(ne_cands);
+        tables_decoded = 0;
+        epilogue_ind_tails = 0;
+        jumps_left = 0;
+    }
     /* A file per WINDOW of the image (OUT_<window>.c, compiled in parallel; the table in OUT.c):
      * adding functions changes only the files of their windows, and recomp.sh compiles only files
      * that changed. */
@@ -3851,16 +4984,21 @@ int main(int argc, char **argv) {
     emit("    rc = api;\n    *count = sizeof(table) / sizeof(table[0]);\n    return table;\n}\n");
     fclose(out);
     const uint64_t tso_relaxed = tso_mem.ro + tso_mem.stack + tso_mem.cs + tso_mem.ret + tso_mem.func;
-    printf("%zu functions (%llu ordered, %llu relaxed; stack_private %llu, callee_save_only %llu, fp_valid %llu, ro_got %zu; direct imports %s; dead-flag elim %s: %" PRIu64 "/%" PRIu64 " = %.1f%%), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " epilogue ind tails, %" PRIu64 " indirect jumps left\n",
+    printf("%zu functions (%llu ordered, %llu relaxed; v16 %llu, bbvec %llu; stack_private %llu, callee_save_only %llu, fp_valid %llu, ro_got %zu, guard_got %s, noescape_fns %llu, cs_verified %llu, cs_calls %llu; direct imports %s; dead-flag elim %s: %" PRIu64 "/%" PRIu64 " = %.1f%%), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " epilogue ind tails, %" PRIu64 " indirect jumps left; ret clones %" PRIu64 "\n",
            function_count, (unsigned long long)ordered_funcs, (unsigned long long)relaxed_funcs,
+           (unsigned long long)v16_funcs, (unsigned long long)bbvec_funcs,
            (unsigned long long)stack_private_funcs, (unsigned long long)callee_save_funcs,
            (unsigned long long)fp_valid_funcs, ro_got_count,
+           has_stack_chk_guard_got ? "yes" : "no",
+           (unsigned long long)noescape_fn_count,
+           (unsigned long long)cs_verified_funcs, (unsigned long long)cs_calls_preserved,
            direct_imports ? "on" : "off",
            dead_flags_enabled ? "on" : "off", flag_writes_killed, flag_writes_total,
            flag_writes_total ? 100.0 * (double)flag_writes_killed / (double)flag_writes_total : 0.0,
            stats[2], stats[0], stats[2] ? 100.0 * (double)stats[0] / (double)stats[2] : 0.0, files,
-           tables_decoded, (unsigned long long)epilogue_ind_tails, jumps_left);
-    printf("generated plain accesses (%s): %" PRIu64 "/%" PRIu64 " (%.2f%%) — stack %" PRIu64 " (%.2f%%), cs %" PRIu64 " (%.2f%%), ret %" PRIu64 " (%.2f%%), ro %" PRIu64 " (%.2f%%, hoisted %" PRIu64 "), func %" PRIu64 " (%.2f%%), live %" PRIu64 "; vec barrier coalesced %" PRIu64 "\n",
+           tables_decoded, (unsigned long long)epilogue_ind_tails, jumps_left,
+           (unsigned long long)ret_blocks_cloned);
+    printf("generated plain accesses (%s): %" PRIu64 "/%" PRIu64 " (%.2f%%) — stack %" PRIu64 " (%.2f%%), cs %" PRIu64 " (%.2f%%), ret %" PRIu64 " (%.2f%%), ro %" PRIu64 " (%.2f%%, hoisted %" PRIu64 ", guard %" PRIu64 ", jt %" PRIu64 "), func %" PRIu64 " (%.2f%%), live %" PRIu64 "; vec barrier coalesced %" PRIu64 ", vst_st %" PRIu64 "\n",
            tso_sync ? "sync" : (tso_stack ? "stack" : "strict"),
            tso_relaxed, tso_mem.total,
            tso_mem.total ? 100.0 * (double)tso_relaxed / (double)tso_mem.total : 0.0,
@@ -3868,8 +5006,10 @@ int main(int argc, char **argv) {
            tso_mem.cs, tso_mem.total ? 100.0 * (double)tso_mem.cs / (double)tso_mem.total : 0.0,
            tso_mem.ret, tso_mem.total ? 100.0 * (double)tso_mem.ret / (double)tso_mem.total : 0.0,
            tso_mem.ro, tso_mem.total ? 100.0 * (double)tso_mem.ro / (double)tso_mem.total : 0.0,
-           tso_mem.ro_base_hits,
+           tso_mem.ro_base_hits, tso_mem.ro_guard_hits, tso_mem.ro_jt_hits,
            tso_mem.func, tso_mem.total ? 100.0 * (double)tso_mem.func / (double)tso_mem.total : 0.0,
-           tso_mem.live, vld_vst_coalesced);
+           tso_mem.live, vld_vst_coalesced, (unsigned long long)vst_st_downgraded);
+    free(cs_verified);
+    free(param_noescape);
     return 0;
 }

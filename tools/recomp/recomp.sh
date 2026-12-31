@@ -147,7 +147,7 @@ echo "${#changed[@]} files to compile"
 # Floating point as on x86: no fused multiply-add.
 if (( ${#changed[@]} > 0 )); then
     printf '%s\n' "${changed[@]}" | xargs -P "$jobs" -I{} clang "${arch[@]+"${arch[@]}"}" -O${OPT:-2} -g -std=gnu11 \
-        -Wall -Wno-unused-label -Wno-unused-variable -ffp-contract=off -fno-strict-aliasing -fvisibility=hidden \
+        -Wall -Wno-unused-label -Wno-unused-variable -ffp-contract=off -fno-strict-aliasing -fno-stack-protector -fvisibility=hidden \
         "${pgo_cflags[@]+"${pgo_cflags[@]}"}" -I"$D/include" -I"$BBCPU/src" -c "$G/{}" -o "$obj_dir/{}.o" || true
     for base in "${changed[@]}"; do
         obj=$obj_dir/$base.o
