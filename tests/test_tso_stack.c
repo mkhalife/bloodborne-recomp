@@ -282,7 +282,8 @@ static void test_edge_cases(void) {
         mk_in(0x00, M(MOVSD), 0, none_op(), none_op()),
         mk_in(0x04, M(RET), 0, none_op(), none_op()),
     };
-    assert(analyze_stack_frame(smovsd, 2, NULL, 0, NULL, 0, 0, 0x00, 0x08).stack_private == 0);
+    TsoStackInfo ssm = analyze_stack_frame(smovsd, 2, NULL, 0, NULL, 0, 0, 0x00, 0x08);
+    assert(ssm.stack_private == 1 && ssm.leaf_lea_private == 1 && ssm.is_leaf == 0 && ssm.callee_save_private == 0);
 
     /* 7. PUSHFQ / POPFQ modify RSP and clear frame_depth. */
     TsoInsn popfq_fn[] = {
@@ -1160,20 +1161,20 @@ static void test_interprocedural_non_escaping(void) {
         mk_in(0x1c, M(RET), 0, none_op(), none_op()),
     };
     TsoStackInfo s1 = analyze_stack_frame_ip(call_safe, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
-                                             NULL, 0, mock_callee_noescape, NULL);
+                                             NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0);
     assert(s1.stack_private == 1 && s1.leaf_lea_private == 1 && s1.is_leaf == 0 && s1.fp_valid == 1);
 
     /* 2. Negative: LEA [rbp - 0x20] passed in RSI (param 1) to callee 0x200 (only param 0 non-escaping). */
     call_safe[3] = mk_in(0x0c, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RBP, -0x20));
     TsoStackInfo s2 = analyze_stack_frame_ip(call_safe, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
-                                             NULL, 0, mock_callee_noescape, NULL);
+                                             NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0);
     assert(s2.stack_private == 0 && s2.leaf_lea_private == 0);
 
     /* 3. Negative: LEA [rbp - 0x20] passed in RDI to unknown callee 0x900. */
     call_safe[3] = mk_in(0x0c, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x20));
     call_safe[4] = mk_in(0x10, M(CALL), 1, mk_imm(0x8f0, 4), none_op()); /* 0x900 */
     TsoStackInfo s3 = analyze_stack_frame_ip(call_safe, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
-                                             NULL, 0, mock_callee_noescape, NULL);
+                                             NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0);
     assert(s3.stack_private == 0);
 
     /* 4. Negative: memcpy-like call (TSO_CALLEE_RET_ARG0) with tainted RDI taints RAX; returning RAX escapes. */
@@ -1188,12 +1189,12 @@ static void test_interprocedural_non_escaping(void) {
         mk_in(0x1c, M(RET), 0, none_op(), none_op()),
     };
     assert(analyze_stack_frame_ip(memcpy_ret, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
-                                  NULL, 0, mock_callee_noescape, NULL).stack_private == 0);
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
 
     /* 5. Positive: memcpy-like call with tainted RSI (not RDI) keeps RAX untainted even when returned. */
     memcpy_ret[3] = mk_in(0x0c, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RBP, -0x20));
     TsoStackInfo s5 = analyze_stack_frame_ip(memcpy_ret, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
-                                             NULL, 0, mock_callee_noescape, NULL);
+                                             NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0);
     assert(s5.stack_private == 1 && s5.leaf_lea_private == 1);
 
     /* 6. Positive: memcpy-like call with tainted RDI followed by overwriting RAX before RET. */
@@ -1209,7 +1210,7 @@ static void test_interprocedural_non_escaping(void) {
         mk_in(0x20, M(RET), 0, none_op(), none_op()),
     };
     assert(analyze_stack_frame_ip(memcpy_clobber, 9, NULL, 0, NULL, 0, 0, 0x00, 0x24,
-                                  NULL, 0, mock_callee_noescape, NULL).stack_private == 1);
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 1);
 
     /* 7. Negative: memset-like call (0x05) rejects tainted RSI (fill byte). */
     TsoInsn memset_rsi[] = {
@@ -1220,7 +1221,7 @@ static void test_interprocedural_non_escaping(void) {
         mk_in(0x10, M(RET), 0, none_op(), none_op()),
     };
     assert(analyze_stack_frame_ip(memset_rsi, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14,
-                                  NULL, 0, mock_callee_noescape, NULL).stack_private == 0);
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
 
     /* 8. Positive vs negative init_taint summary check for param 0 (RDI). */
     TsoInsn sum_safe[] = {
@@ -1228,19 +1229,22 @@ static void test_interprocedural_non_escaping(void) {
         mk_in(0x04, M(RET), 0, none_op(), none_op()),
     };
     assert(tso_taint_non_escaping(sum_safe, 2, 0, 0, 0, 0x00, 0x08, NULL, NULL,
-                                  (uint16_t)(1u << RDI), mock_callee_noescape, NULL) == 1);
+                                  (uint16_t)(1u << RDI), mock_callee_noescape, NULL,
+                                  0, NULL, 0, 0, 0, 0) == 1);
     TsoInsn sum_esc_ret[] = {
         mk_in(0x00, M(MOV), 2, mk_reg(RAX, 8), mk_reg(RDI, 8)),
         mk_in(0x04, M(RET), 0, none_op(), none_op()),
     };
     assert(tso_taint_non_escaping(sum_esc_ret, 2, 0, 0, 0, 0x00, 0x08, NULL, NULL,
-                                  (uint16_t)(1u << RDI), mock_callee_noescape, NULL) == 0);
+                                  (uint16_t)(1u << RDI), mock_callee_noescape, NULL,
+                                  0, NULL, 0, 0, 0, 0) == 0);
     TsoInsn sum_esc_store[] = {
         mk_in(0x00, M(MOV), 2, mk_mem(RSI, 0, 8), mk_reg(RDI, 8)),
         mk_in(0x04, M(RET), 0, none_op(), none_op()),
     };
     assert(tso_taint_non_escaping(sum_esc_store, 2, 0, 0, 0, 0x00, 0x08, NULL, NULL,
-                                  (uint16_t)(1u << RDI), mock_callee_noescape, NULL) == 0);
+                                  (uint16_t)(1u << RDI), mock_callee_noescape, NULL,
+                                  0, NULL, 0, 0, 0, 0) == 0);
 }
 
 static void test_cmpxchg16b_and_mulx_taint(void) {
@@ -1309,6 +1313,392 @@ static void test_cmpxchg16b_and_mulx_taint(void) {
     assert(analyze_stack_frame(mulx_clear, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20).stack_private == 1);
 }
 
+static void test_clean_indirect_call_taint(void) {
+    /* 1. Positive: indirect call with tainted RBX (callee-saved, not arg/RAX/R10) only dereferenced. */
+    TsoInsn ok[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RBX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(CALL), 1, mk_reg(RAX, 8), none_op()),
+        mk_in(0x14, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RBX, 0, 8)),
+        mk_in(0x18, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x1c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x20, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo s = analyze_stack_frame_ip(ok, 9, NULL, 0, NULL, 0, 0, 0x00, 0x24,
+                                            NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0);
+    assert(s.stack_private == 1 && s.leaf_lea_private == 1);
+
+    /* 2. Negative: indirect call with tainted RBX that later escapes via return. */
+    TsoInsn esc_after[] = {
+        ok[0], ok[1], ok[2], ok[3], ok[4],
+        mk_in(0x14, M(MOV), 2, mk_reg(RAX, 8), mk_reg(RBX, 8)),
+        ok[6], ok[7], ok[8],
+    };
+    assert(analyze_stack_frame_ip(esc_after, 9, NULL, 0, NULL, 0, 0, 0x00, 0x24,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
+
+    /* 3. Negative: indirect call with taint in any of RDI/RSI/RDX/RCX/R8/R9/RAX/R10. */
+    const int bad_regs[8] = { RDI, RSI, RDX, RCX, R8, R9, RAX, R10 };
+    for (int i = 0; i < 8; ++i) {
+        TsoInsn bad[] = {
+            mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+            mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+            mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+            mk_in(0x0c, M(LEA), 2, mk_reg(bad_regs[i], 8), mk_agen(RBP, -0x20)),
+            mk_in(0x10, M(CALL), 1, mk_reg(R11, 8), none_op()),
+            mk_in(0x14, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+            mk_in(0x18, M(POP), 1, mk_reg(RBP, 8), none_op()),
+            mk_in(0x1c, M(RET), 0, none_op(), none_op()),
+        };
+        assert(analyze_stack_frame_ip(bad, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
+                                      NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
+    }
+
+    /* 4. Negative: strict leaf mode (callee_noescape == NULL) still rejects indirect call. */
+    assert(analyze_stack_frame_ip(ok, 9, NULL, 0, NULL, 0, 0, 0x00, 0x24,
+                                  NULL, 0, NULL, NULL, NULL, 0, 0).stack_private == 0);
+}
+
+static void test_jump_table_taint(void) {
+    TsoInsn jt_ok[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RBX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(JMP), 1, mk_reg(RCX, 8), none_op()),
+        mk_in(0x14, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RBX, 0, 8)),
+        mk_in(0x18, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x1c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x20, M(RET), 0, none_op(), none_op()),
+        mk_in(0x24, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x28, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x2c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x30, M(RET), 0, none_op(), none_op()),
+    };
+    const uint64_t jtt[] = { 0x14, 0x24 };
+    /* 1. Positive: verified jump table targets don't escape tainted RBX. */
+    TsoStackInfo s1 = analyze_stack_frame_ip(jt_ok, 13, jtt, 2, NULL, 0, 0, 0x00, 0x34,
+                                             NULL, 0, NULL, NULL, jtt, 2, 1);
+    assert(s1.stack_private == 1 && s1.leaf_lea_private == 1);
+
+    /* 2. Negative: unverified jump table (all_jt_bounds_verified == 0). */
+    assert(analyze_stack_frame_ip(jt_ok, 13, jtt, 2, NULL, 0, 0, 0x00, 0x34,
+                                  NULL, 0, NULL, NULL, jtt, 2, 0).stack_private == 0);
+
+    /* 3. Negative: verified jump table where one arm returns tainted RBX. */
+    jt_ok[9] = mk_in(0x24, M(MOV), 2, mk_reg(RAX, 8), mk_reg(RBX, 8));
+    assert(analyze_stack_frame_ip(jt_ok, 13, jtt, 2, NULL, 0, 0, 0x00, 0x34,
+                                  NULL, 0, NULL, NULL, jtt, 2, 1).stack_private == 0);
+}
+
+static void test_string_ops_taint(void) {
+    /* 1. Positive: REP STOSQ with tainted RDI (stack buffer) and untainted RAX/RCX. */
+    TsoInsn stos_ok[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x0c, M(MOV), 2, mk_reg(RCX, 8), mk_imm(4, 4)),
+        mk_in(0x10, M(STOSQ), 0, none_op(), none_op()),
+        mk_in(0x14, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x18, M(RET), 0, none_op(), none_op()),
+    };
+    stos_ok[4].in.rep = 1;
+    TsoStackInfo s1 = analyze_stack_frame(stos_ok, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c);
+    assert(s1.stack_private == 1 && s1.leaf_lea_private == 1);
+
+    /* 2. Negative: STOSQ with tainted RAX escapes stack address into memory. */
+    TsoInsn stos_bad[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(STOSQ), 0, none_op(), none_op()),
+        mk_in(0x0c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(stos_bad, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).stack_private == 0);
+
+    /* 3. Negative: REP STOSQ keeps RDI taint; returning RDI fails. */
+    TsoInsn stos_ret_rdi[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(STOSQ), 0, none_op(), none_op()),
+        mk_in(0x0c, M(MOV), 2, mk_reg(RAX, 8), mk_reg(RDI, 8)),
+        mk_in(0x10, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    stos_ret_rdi[2].in.rep = 1;
+    assert(analyze_stack_frame(stos_ret_rdi, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18).stack_private == 0);
+
+    /* 4. Positive: REP MOVSB keeps RSI/RDI taint, clears RCX (so returning RCX is safe). */
+    TsoInsn movs_ok[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(LEA), 2, mk_reg(RCX, 8), mk_agen(RSP, 0x10)),
+        mk_in(0x0c, M(MOVSB), 0, none_op(), none_op()),
+        mk_in(0x10, M(MOV), 2, mk_reg(RAX, 8), mk_reg(RCX, 8)),
+        mk_in(0x14, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x18, M(RET), 0, none_op(), none_op()),
+    };
+    movs_ok[3].in.rep = 1;
+    assert(analyze_stack_frame(movs_ok, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c).stack_private == 1);
+
+    /* 5. Positive: LODSD (size 4) clears tainted RAX; Negative: LODSB (size 1) keeps tainted RAX. */
+    TsoInsn lods[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(LODSD), 0, none_op(), none_op()),
+        mk_in(0x0c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(lods, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).stack_private == 1);
+    lods[2] = mk_in(0x08, M(LODSB), 0, none_op(), none_op());
+    assert(analyze_stack_frame(lods, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14).stack_private == 0);
+
+    /* 6. Negative: REPE SCASB keeps tainted RCX (can stop early). */
+    TsoInsn scas_rcx[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RCX, 8), mk_agen(RSP, 0x08)),
+        mk_in(0x08, M(SCASB), 0, none_op(), none_op()),
+        mk_in(0x0c, M(MOV), 2, mk_reg(RAX, 8), mk_reg(RCX, 8)),
+        mk_in(0x10, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    scas_rcx[2].in.rep = 1;
+    assert(analyze_stack_frame(scas_rcx, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18).stack_private == 0);
+
+    /* 7. Negative: string op still disqualifies callee_save_private when !stack_private. */
+    TsoInsn cs_bad[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(PUSH), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x0c, M(MOV), 2, mk_reg(RAX, 8), mk_reg(RBP, 8)), /* hard escape -> !stack_private */
+        mk_in(0x10, M(STOSQ), 0, none_op(), none_op()),
+        mk_in(0x14, M(POP), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x18, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x1c, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo scs = analyze_stack_frame(cs_bad, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20);
+    assert(scs.stack_private == 0 && scs.callee_save_private == 0);
+}
+
+static void test_tail_call_taint(void) {
+    /* 1. Positive: direct out-of-function tail call to 0x200 with tainted RDI (arg0 non-escaping). */
+    TsoInsn dtail_ok[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x14, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x18, M(JMP), 1, mk_imm(0x1e8, 4), none_op()), /* 0x200 */
+    };
+    assert(analyze_stack_frame_ip(dtail_ok, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 1);
+
+    /* 2. Negative: direct tail call to 0x300 (TSO_CALLEE_RET_ARG0) with tainted RDI. */
+    dtail_ok[6] = mk_in(0x18, M(JMP), 1, mk_imm(0x2e8, 4), none_op()); /* 0x300 */
+    assert(analyze_stack_frame_ip(dtail_ok, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
+
+    /* 3. Positive: direct tail call to 0x300 with tainted RSI (arg1 non-escaping, not returned). */
+    dtail_ok[3] = mk_in(0x0c, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RBP, -0x20));
+    assert(analyze_stack_frame_ip(dtail_ok, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 1);
+
+    /* 4. Negative: direct tail call to 0x200 with tainted RSI (not in 0x01 mask). */
+    dtail_ok[6] = mk_in(0x18, M(JMP), 1, mk_imm(0x1e8, 4), none_op()); /* 0x200 */
+    assert(analyze_stack_frame_ip(dtail_ok, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
+
+    /* 5. Positive: epilogue indirect tail call (`pop rbp; jmp r11`) with untainted args/RAX/R10. */
+    TsoInsn itail[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RBX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(MOV), 2, mk_reg(RBX, 8), mk_mem(RBX, 0, 8)),
+        mk_in(0x14, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x18, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x1c, M(JMP), 1, mk_reg(R11, 8), none_op()),
+    };
+    assert(analyze_stack_frame_ip(itail, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 1);
+
+    /* 6. Negative: epilogue indirect tail call with tainted RDI. */
+    itail[3] = mk_in(0x0c, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x20));
+    itail[4] = mk_in(0x10, M(NOP), 0, none_op(), none_op());
+    assert(analyze_stack_frame_ip(itail, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
+}
+
+static void test_private_stack_spill_taint(void) {
+    /* 1. Positive: spill tainted ptr to [rbp - 0x10], reload into RCX, dereference only. */
+    TsoInsn spill_ok[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(MOV), 2, mk_mem(RBP, -0x10, 8), mk_reg(RAX, 8)),
+        mk_in(0x14, M(MOV), 2, mk_reg(RCX, 8), mk_mem(RBP, -0x10, 8)),
+        mk_in(0x18, M(MOV), 2, mk_mem(RCX, 0, 8), mk_reg(RDI, 8)),
+        mk_in(0x1c, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x20, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x24, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x28, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo s1 = analyze_stack_frame(spill_ok, 11, NULL, 0, NULL, 0, 0, 0x00, 0x2c);
+    assert(s1.stack_private == 1 && s1.leaf_lea_private == 1);
+
+    /* 2. Negative: reload spilled tainted ptr and return it in RAX. */
+    spill_ok[7] = mk_in(0x1c, M(MOV), 2, mk_reg(RAX, 8), mk_reg(RCX, 8));
+    assert(analyze_stack_frame(spill_ok, 11, NULL, 0, NULL, 0, 0, 0x00, 0x2c).stack_private == 0);
+
+    /* 3. Negative: reload spilled tainted ptr and store it to heap [rsi]. */
+    spill_ok[6] = mk_in(0x18, M(MOV), 2, mk_mem(RSI, 0, 8), mk_reg(RCX, 8));
+    spill_ok[7] = mk_in(0x1c, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4));
+    assert(analyze_stack_frame(spill_ok, 11, NULL, 0, NULL, 0, 0, 0x00, 0x2c).stack_private == 0);
+
+    /* 4. Positive: exact 8B untainted overwrite clears tainted spill slot. */
+    TsoInsn spill_clear[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(MOV), 2, mk_mem(RBP, -0x10, 8), mk_reg(RAX, 8)),
+        mk_in(0x14, M(MOV), 2, mk_mem(RBP, -0x10, 8), mk_reg(RDI, 8)),
+        mk_in(0x18, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RBP, -0x10, 8)),
+        mk_in(0x1c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x20, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x24, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(spill_clear, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28).stack_private == 1);
+
+    /* 5. Negative: 4B overlapping read from tainted spill slot taints dest. */
+    spill_clear[5] = mk_in(0x14, M(NOP), 0, none_op(), none_op());
+    spill_clear[6] = mk_in(0x18, M(MOV), 2, mk_reg(RAX, 4), mk_mem(RBP, -0x0c, 4));
+    assert(analyze_stack_frame(spill_clear, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28).stack_private == 0);
+
+    /* 6. Negative: [rsp + 0x70] write overlaps tainted [rbp - 0x10] (frame_bottom == 0x80). */
+    TsoInsn rsp_overlap[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(MOV), 2, mk_mem(RBP, -0x10, 8), mk_reg(RAX, 8)),
+        mk_in(0x14, M(MOV), 2, mk_mem(RSP, 0x70, 8), mk_reg(RDI, 8)),
+        mk_in(0x18, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x1c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x20, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x24, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(rsp_overlap, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28).stack_private == 0);
+
+    /* 7. Negative: frame_depth_ok == 0 (mid-body push/pop) rejects spill taint tracking. */
+    TsoInsn bad_depth[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x0c, M(PUSH), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x10, M(POP), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x14, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x18, M(MOV), 2, mk_mem(RBP, -0x10, 8), mk_reg(RAX, 8)),
+        mk_in(0x1c, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x20, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x24, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x28, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(bad_depth, 11, NULL, 0, NULL, 0, 0, 0x00, 0x2c).stack_private == 0);
+
+    /* 8. Negative: ANY tainted spill slot live across a returning CALL is rejected (prevents
+     *    indirect escape through param_noescape callees like memcpy or 9+ stack args). */
+    TsoInsn call_spill[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(MOV), 2, mk_mem(RBP, -0x10, 8), mk_reg(RAX, 8)),
+        mk_in(0x14, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x18, M(CALL), 1, mk_imm(0x1e8, 4), none_op()), /* 0x200 */
+        mk_in(0x1c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x20, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x24, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame_ip(call_spill, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
+    call_spill[4] = mk_in(0x10, M(MOV), 2, mk_mem(RBP, -0x50, 8), mk_reg(RAX, 8));
+    assert(analyze_stack_frame_ip(call_spill, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
+
+    /* 9. Negative: PUSH [rbp-0x10] reading a tainted spill slot is rejected. */
+    TsoInsn push_spill[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(MOV), 2, mk_mem(RBP, -0x10, 8), mk_reg(RAX, 8)),
+        mk_in(0x14, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x18, M(PUSH), 1, mk_mem(RBP, -0x10, 8), none_op()),
+        mk_in(0x1c, M(POP), 1, mk_reg(RCX, 8), none_op()),
+        mk_in(0x20, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x24, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x28, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(push_spill, 11, NULL, 0, NULL, 0, 0, 0x00, 0x2c).stack_private == 0);
+
+    /* 10. Negative: direct tail call with tainted RAX rejected even when init_taint == 0. */
+    TsoInsn tail_rax[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x14, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x18, M(JMP), 1, mk_imm(0x2e8, 4), none_op()), /* 0x300 */
+    };
+    assert(analyze_stack_frame_ip(tail_rax, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
+
+    /* 11. Negative: REP LODSD with tainted RAX keeps RAX tainted (RCX may be 0). */
+    TsoInsn rep_lods[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x10, M(LODSD), 0, none_op(), none_op()),
+        mk_in(0x14, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x18, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x1c, M(RET), 0, none_op(), none_op()),
+    };
+    rep_lods[4].in.rep = 1;
+    assert(analyze_stack_frame(rep_lods, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20).stack_private == 0);
+}
+
+static void test_large_func_over_4096(void) {
+    const size_t n = 4500;
+    TsoInsn *fn = (TsoInsn *)calloc(n, sizeof(*fn));
+    assert(fn != NULL);
+    fn[0] = mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op());
+    fn[1] = mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8));
+    fn[2] = mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4));
+    fn[3] = mk_in(0x0c, M(LEA), 2, mk_reg(RBX, 8), mk_agen(RBP, -0x20));
+    for (size_t i = 4; i < n - 3; ++i)
+        fn[i] = mk_in((uint64_t)(i * 4), M(NOP), 0, none_op(), none_op());
+    fn[n - 3] = mk_in((uint64_t)((n - 3) * 4), M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4));
+    fn[n - 2] = mk_in((uint64_t)((n - 2) * 4), M(POP), 1, mk_reg(RBP, 8), none_op());
+    fn[n - 1] = mk_in((uint64_t)((n - 1) * 4), M(RET), 0, none_op(), none_op());
+
+    /* 1. Positive: 4500-insn function with non-escaping LEA succeeds via heap-allocated taint buffers. */
+    TsoStackInfo s = analyze_stack_frame(fn, n, NULL, 0, NULL, 0, 0, 0x00, (uint64_t)(n * 4));
+    assert(s.stack_private == 1 && s.leaf_lea_private == 1);
+
+    /* 2. Negative: same 4500-insn function returning tainted RBX at the end is caught. */
+    fn[n - 4] = mk_in((uint64_t)((n - 4) * 4), M(MOV), 2, mk_reg(RAX, 8), mk_reg(RBX, 8));
+    assert(analyze_stack_frame(fn, n, NULL, 0, NULL, 0, 0, 0x00, (uint64_t)(n * 4)).stack_private == 0);
+
+    free(fn);
+}
+
 int main(void) {
     test_pure_fp_and_bounds();
     test_lea_and_rsp_escapes();
@@ -1326,6 +1716,12 @@ int main(void) {
     test_partial_xchg_xadd_cmpxchg_taint();
     test_cmpxchg16b_and_mulx_taint();
     test_interprocedural_non_escaping();
+    test_clean_indirect_call_taint();
+    test_jump_table_taint();
+    test_string_ops_taint();
+    test_tail_call_taint();
+    test_private_stack_spill_taint();
+    test_large_func_over_4096();
     puts("test_tso_stack: PASS");
     return 0;
 }
