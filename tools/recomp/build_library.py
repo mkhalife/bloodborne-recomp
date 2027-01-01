@@ -35,7 +35,7 @@ import pathlib
 import platform
 
 # Bump when codegen semantics change in a checkout without a new git commit.
-CODEGEN_SALT = 'tso-phase3-unal-neon-spill'
+CODEGEN_SALT = 'tso-phase4-ymm-v16-spillband-novec'
 import re
 import shutil
 import subprocess

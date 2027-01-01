@@ -36,6 +36,13 @@ typedef struct {
     uint64_t callee_saved_bytes; /* bytes pushed after push rbp; mov rbp, rsp (or from entry_rsp if frameless) */
     int is_leaf;                 /* 1 iff zero CALLs, zero body PUSH/POP/SUB rsp, no tail-call with rsp != entry_rsp */
     int leaf_lea_private;        /* 1 iff stack_private was granted via leaf non-escaping LEA taint analysis */
+    int has_priv_spill_band;     /* 1 iff [spill_lo, spill_hi) relative to spill_use_rbp?RBP:RSP is provably private */
+    int spill_use_rbp;           /* 1 iff spill band is RBP-relative; 0 iff RSP-relative */
+    int64_t spill_lo;            /* inclusive lower displacement of private spill band */
+    int64_t spill_hi;            /* exclusive upper displacement of private spill band */
+    int has_canary_slot;         /* 1 iff [canary_disp, canary_disp+8) is a write-once __stack_chk_guard slot */
+    int canary_use_rbp;          /* 1 iff canary slot is RBP-relative; 0 iff RSP-relative */
+    int64_t canary_disp;         /* signed displacement of the canary slot */
 } TsoStackInfo;
 
 static inline int tso_has_target(const uint64_t *targets, size_t count, uint64_t off) {
@@ -360,16 +367,18 @@ static inline int tso_range_overlaps_tainted_slot(int64_t lo, int64_t hi, uint64
  * `init_taint` seeds extra incoming tainted GPR bits at entry (0 when checking stack-pointer
  * privacy; (1u << arg_reg) when computing parameter non-escape summaries).
  * Returns 1 iff provably non-escaping. */
-static inline int tso_taint_non_escaping_ex(const TsoInsn *list, size_t count,
-                                            int fp_candidate, uint64_t callee_saved_bytes,
-                                            size_t pro_push_end, uint64_t fn_start,
-                                            uint64_t fn_end, const uint8_t *is_noret_call,
-                                            const uint8_t *in_tail_arr, uint16_t init_taint,
-                                            TsoCalleeNoEscapeFn callee_noescape, void *callee_ctx,
-                                            int computed_jump, const uint64_t *jt_targets,
-                                            size_t jt_target_count, int all_jt_bounds_verified,
-                                            int frame_depth_ok, uint64_t frame_bottom,
-                                            uint64_t frame_depth, int saw_and_align, int is_leaf) {
+static inline int tso_taint_non_escaping_core(const TsoInsn *list, size_t count,
+                                              int fp_candidate, uint64_t callee_saved_bytes,
+                                              size_t pro_push_end, uint64_t fn_start,
+                                              uint64_t fn_end, const uint8_t *is_noret_call,
+                                              const uint8_t *in_tail_arr, uint16_t init_taint,
+                                              TsoCalleeNoEscapeFn callee_noescape, void *callee_ctx,
+                                              int computed_jump, const uint64_t *jt_targets,
+                                              size_t jt_target_count, int all_jt_bounds_verified,
+                                              int frame_depth_ok, uint64_t frame_bottom,
+                                              uint64_t frame_depth, int saw_and_align, int is_leaf,
+                                              size_t only_seed_idx, int *out_neg_ptr_arith) {
+    if (out_neg_ptr_arith) *out_neg_ptr_arith = 0;
     if (!list || count == 0 || count > 16384) return 0;
     static const int arg_regs[6] = { RDI, RSI, RDX, RCX, R8, R9 };
     const uint16_t caller_saved_mask = (uint16_t)((1u << RAX) | (1u << RCX) | (1u << RDX) |
@@ -378,7 +387,8 @@ static inline int tso_taint_non_escaping_ex(const TsoInsn *list, size_t count,
     const uint16_t arg_and_rax_r10_mask = (uint16_t)((1u << RDI) | (1u << RSI) | (1u << RDX) |
                                                      (1u << RCX) | (1u << R8) | (1u << R9) |
                                                      (1u << RAX) | (1u << R10));
-    const uint16_t base_taint = (uint16_t)((1u << RSP) | (fp_candidate ? (1u << RBP) : 0));
+    const int seed_mode = (only_seed_idx != SIZE_MAX);
+    const uint16_t base_taint = seed_mode ? 0 : (uint16_t)((1u << RSP) | (fp_candidate ? (1u << RBP) : 0));
     const int use_rbp_slots = fp_candidate && !saw_and_align && frame_depth_ok && frame_bottom > 0;
     const int rsp_spill_frame =
         (fp_candidate && saw_and_align && frame_depth_ok && frame_depth >= 8) ||
@@ -784,9 +794,13 @@ static inline int tso_taint_non_escaping_ex(const TsoInsn *list, size_t count,
                 if (dreg != RSP && !(fp_candidate && dreg == RBP)) {
                     const BbOp *src = &in->op[1];
                     int src_t = 0;
-                    if (src->type == OP_AGEN) {
+                    if (seed_mode && i == only_seed_idx) {
+                        src_t = 1;
+                    } else if (src->type == OP_AGEN) {
                         if (src->base < 16 && ((T >> src->base) & 1u)) src_t = 1;
                         if (src->index < 16 && ((T >> src->index) & 1u)) src_t = 1;
+                        if (seed_mode && src_t && out_neg_ptr_arith && src->disp < 0)
+                            *out_neg_ptr_arith = 1;
                     }
                     if (src_t) t |= (uint16_t)(1u << dreg);
                     else t &= (uint16_t)~(1u << dreg);
@@ -851,6 +865,12 @@ static inline int tso_taint_non_escaping_ex(const TsoInsn *list, size_t count,
                                    (m == M(IMUL) && in->count == 3) || is_cmov) ? 1 : 0;
                     for (int k = start_k; k < in->count && k < 5; ++k)
                         if (tso_is_gpr_tainted(T, &in->op[k])) src_t = 1;
+                    if (seed_mode && out_neg_ptr_arith && src_t) {
+                        if (m == M(SUB) || m == M(AND) || m == M(NEG) || m == M(DEC) ||
+                            (m == M(ADD) && !(in->count >= 2 && in->op[1].type == OP_IMM && in->op[1].disp >= 0))) {
+                            *out_neg_ptr_arith = 1;
+                        }
+                    }
                     if (src_t) t |= (uint16_t)(1u << dreg);
                     else if (!is_partial) t &= (uint16_t)~(1u << dreg);
                 }
@@ -895,6 +915,24 @@ done:
         free(reachable);
     }
     return result;
+}
+
+static inline int tso_taint_non_escaping_ex(const TsoInsn *list, size_t count,
+                                            int fp_candidate, uint64_t callee_saved_bytes,
+                                            size_t pro_push_end, uint64_t fn_start,
+                                            uint64_t fn_end, const uint8_t *is_noret_call,
+                                            const uint8_t *in_tail_arr, uint16_t init_taint,
+                                            TsoCalleeNoEscapeFn callee_noescape, void *callee_ctx,
+                                            int computed_jump, const uint64_t *jt_targets,
+                                            size_t jt_target_count, int all_jt_bounds_verified,
+                                            int frame_depth_ok, uint64_t frame_bottom,
+                                            uint64_t frame_depth, int saw_and_align, int is_leaf) {
+    return tso_taint_non_escaping_core(list, count, fp_candidate, callee_saved_bytes, pro_push_end,
+                                       fn_start, fn_end, is_noret_call, in_tail_arr, init_taint,
+                                       callee_noescape, callee_ctx, computed_jump, jt_targets,
+                                       jt_target_count, all_jt_bounds_verified, frame_depth_ok,
+                                       frame_bottom, frame_depth, saw_and_align, is_leaf,
+                                       SIZE_MAX, NULL);
 }
 
 static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
@@ -1083,18 +1121,295 @@ static inline int tso_tail_restores_rsp(const TsoInsn *list, size_t count, size_
     return !saw_and_align && add_sum + pop_bytes == pro_depth;
 }
 
-static inline TsoStackInfo analyze_stack_frame_ip(const TsoInsn *list, size_t count,
-                                                  const uint64_t *targets, size_t target_count,
-                                                  const TsoPatchSpan *patches, size_t patch_count,
-                                                  int computed_jump, uint64_t fn_start,
-                                                  uint64_t fn_end,
-                                                  const uint8_t *is_noret_call, int has_interp,
-                                                  TsoCalleeNoEscapeFn callee_noescape,
-                                                  void *callee_ctx,
-                                                  const uint64_t *jt_targets,
-                                                  size_t jt_target_count,
-                                                  int all_jt_bounds_verified) {
-    TsoStackInfo info = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+static inline int tso_iv_cmp(const void *a, const void *b) {
+    const int64_t *x = (const int64_t *)a, *y = (const int64_t *)b;
+    return x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : (x[1] < y[1] ? -1 : x[1] > y[1]);
+}
+
+static inline int tso_is_readonly_mem_insn(int m) {
+    return m == M(CMP) || m == M(TEST) || m == M(BT) || m == M(COMISS) || m == M(UCOMISS) ||
+           m == M(COMISD) || m == M(UCOMISD) || m == M(VCOMISS) || m == M(VUCOMISS) ||
+           m == M(VCOMISD) || m == M(VUCOMISD) || m == M(PTEST) || m == M(VPTEST) ||
+           m == M(VTESTPS) || m == M(LEA);
+}
+
+static inline void tso_compute_spill_band(const TsoInsn *list, size_t count,
+                                          int fp_candidate, uint64_t callee_saved_bytes,
+                                          size_t pro_push_end, uint64_t fn_start,
+                                          uint64_t fn_end, const uint8_t *is_noret_call,
+                                          const uint8_t *in_tail_arr,
+                                          TsoCalleeNoEscapeFn callee_noescape, void *callee_ctx,
+                                          const uint64_t *jt_targets, size_t jt_target_count,
+                                          int all_jt_bounds_verified,
+                                          int frame_depth_ok, uint64_t pro_depth,
+                                          int saw_and_align, int has_body_rsp_mod,
+                                          int has_any_non_noret_call,
+                                          TsoStackInfo *info) {
+    if (!list || !count || !info || info->stack_private || !frame_depth_ok || has_body_rsp_mod)
+        return;
+    const int use_rbp = fp_candidate && !saw_and_align;
+    int64_t frame_lo = 0, frame_hi = 0;
+    if (use_rbp) {
+        if (pro_depth <= callee_saved_bytes + 8) return;
+        frame_lo = -(int64_t)(pro_depth - 8);
+        frame_hi = -(int64_t)callee_saved_bytes;
+    } else if (fp_candidate && saw_and_align) {
+        if (pro_depth < 8) return;
+        frame_lo = 0;
+        frame_hi = (int64_t)pro_depth;
+    } else {
+        if (pro_depth <= callee_saved_bytes) return;
+        frame_lo = 0;
+        frame_hi = (int64_t)(pro_depth - callee_saved_bytes);
+    }
+    if (frame_lo >= frame_hi) return;
+    const uint64_t frame_bottom = (use_rbp && pro_depth >= 8) ? (pro_depth - 8) : 0;
+
+    /* Exclude outgoing stack argument area at [rsp + 0 .. out_arg_hi) when non-noreturn CALLs exist. */
+    int64_t rsp_writes[64][2];
+    size_t nw = 0;
+    if (has_any_non_noret_call) {
+        for (size_t i = 0; i < count; ++i) {
+            const BbInsn *in = &list[i].in;
+            if (in_tail_arr && in_tail_arr[i]) continue;
+            if (tso_is_readonly_mem_insn(in->mnemonic)) continue;
+            for (int k = 0; k < in->count && k < 5; ++k) {
+                const BbOp *op = &in->op[k];
+                if (op->type != OP_MEM) continue;
+                if (k != 0 && in->mnemonic != M(XCHG) && in->mnemonic != M(XADD) &&
+                    in->mnemonic != M(CMPXCHG))
+                    continue;
+                if (op->base != RSP && op->index != RSP) continue;
+                if (op->segment || op->index != 0xff || op->size == 0) return;
+                if (op->disp >= 0 && op->disp < 0x1000) {
+                    if (nw >= 64) return;
+                    rsp_writes[nw][0] = op->disp;
+                    rsp_writes[nw][1] = op->disp + (int64_t)op->size;
+                    ++nw;
+                }
+            }
+        }
+    }
+    int64_t out_arg_hi = 0;
+    if (nw > 0) {
+        qsort(rsp_writes, nw, sizeof(rsp_writes[0]), tso_iv_cmp);
+        for (size_t i = 0; i < nw; ++i) {
+            if (rsp_writes[i][0] < 0x80 || rsp_writes[i][0] <= out_arg_hi + 64) {
+                if (rsp_writes[i][1] > out_arg_hi) out_arg_hi = rsp_writes[i][1];
+            } else {
+                break;
+            }
+        }
+    }
+    const int64_t band_lo = frame_lo + out_arg_hi;
+    if (band_lo >= frame_hi) return;
+
+    /* Collect all non-epilogue stack OP_AGEN sites; require all to have constant disp & no index. */
+    int64_t min_esc_disp = frame_hi;
+    size_t agen_tested = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const BbInsn *in = &list[i].in;
+        const int m = in->mnemonic;
+        const int in_tail = in_tail_arr ? in_tail_arr[i] : 0;
+        if (tso_is_string_insn(in)) return;
+        if (in_tail && fp_candidate && tso_is_lea_rsp_rbp_cs(in, callee_saved_bytes)) continue;
+        if (in_tail && fp_candidate && m == M(MOV) && in->count >= 2 &&
+            tso_is_reg(&in->op[0], RSP) && tso_is_reg(&in->op[1], RBP))
+            continue;
+        for (int k = 0; k < in->count && k < 5; ++k) {
+            const BbOp *op = &in->op[k];
+            if (tso_is_reg(op, RSP) && !(fp_candidate && i == 1 && k == 1) &&
+                !(k == 0 && (m == M(SUB) || m == M(ADD) || m == M(AND)))) {
+                return; /* direct MOV reg, RSP or similar */
+            }
+            if (fp_candidate && tso_is_reg(op, RBP) &&
+                !(i == 0 && k == 0) && !(i == 1 && k == 0) &&
+                !(in_tail && m == M(POP) && k == 0)) {
+                return; /* direct MOV reg, RBP or similar */
+            }
+            if (op->type != OP_AGEN) continue;
+            const int touches_rsp = (op->base == RSP || op->index == RSP);
+            const int touches_rbp = fp_candidate && (op->base == RBP || op->index == RBP);
+            if (!touches_rsp && !touches_rbp) continue;
+            if (op->segment || op->index != 0xff) return;
+            if (op->disp < -0x1000000 || op->disp > 0x1000000) return;
+            if (saw_and_align && touches_rbp) return; /* cannot relate RBP and RSP across dynamic align */
+            int64_t norm = op->disp;
+            if (use_rbp && op->base == RSP) norm = -(int64_t)frame_bottom + op->disp;
+            if (m == M(LEA) && in->count >= 2 && k == 1 && in->op[0].type == OP_REG &&
+                in->op[0].kind == RK_GPR && in->op[0].reg < 16) {
+                if (agen_tested >= 32) return;
+                ++agen_tested;
+                int neg_arith = 0;
+                const int non_esc = tso_taint_non_escaping_core(
+                    list, count, fp_candidate, callee_saved_bytes, pro_push_end,
+                    fn_start, fn_end, is_noret_call, in_tail_arr, 0,
+                    callee_noescape, callee_ctx, 0, jt_targets, jt_target_count,
+                    all_jt_bounds_verified, frame_depth_ok, frame_bottom, pro_depth,
+                    saw_and_align, 0, i, &neg_arith);
+                if (neg_arith && !non_esc) return;
+                if (non_esc) continue;
+            }
+            if (norm >= min_esc_disp) continue;
+            if (norm < min_esc_disp) min_esc_disp = norm;
+        }
+    }
+    const int64_t band_hi = min_esc_disp < frame_hi ? min_esc_disp : frame_hi;
+    if (band_lo < band_hi) {
+        info->has_priv_spill_band = 1;
+        info->spill_use_rbp = use_rbp;
+        info->spill_lo = band_lo;
+        info->spill_hi = band_hi;
+    }
+}
+
+/* Detects a write-once __stack_chk_guard canary slot stored in the entry block and only
+ * read/compared elsewhere (never address-taken, never overwritten). */
+static inline void tso_detect_canary_slot(const TsoInsn *list, size_t count,
+                                          const uint64_t *targets, size_t target_count,
+                                          uint64_t guard_got, int fp_valid,
+                                          int saw_and_align, uint64_t callee_saved_bytes,
+                                          uint64_t pro_depth, int has_body_rsp_mod,
+                                          int has_patch, TsoStackInfo *info) {
+    if (!list || !count || !info || !guard_got || has_patch || has_body_rsp_mod || pro_depth < 8)
+        return;
+    if (info->stack_private) return;
+    const int use_rbp = fp_valid && !saw_and_align;
+    int64_t frame_lo = 0, frame_hi = 0;
+    if (use_rbp) {
+        if (pro_depth <= callee_saved_bytes + 8) return;
+        frame_lo = -(int64_t)(pro_depth - 8);
+        frame_hi = -(int64_t)callee_saved_bytes;
+    } else if (fp_valid && saw_and_align) {
+        frame_lo = 0;
+        frame_hi = (int64_t)pro_depth;
+    } else {
+        if (pro_depth <= callee_saved_bytes) return;
+        frame_lo = 0;
+        frame_hi = (int64_t)(pro_depth - callee_saved_bytes);
+    }
+    const uint64_t frame_bottom = (use_rbp && pro_depth >= 8) ? (pro_depth - 8) : 0;
+
+    uint16_t ptr_mask = 0, val_mask = 0;
+    size_t store_idx = SIZE_MAX;
+    int64_t cdisp = 0;
+    const size_t scan_lim = count < 64 ? count : 64;
+    for (size_t i = 0; i < scan_lim; ++i) {
+        if (i > 0 && list[i - 1].off + list[i - 1].in.length != list[i].off) break;
+        if (i > 0 && tso_has_target(targets, target_count, list[i].off)) break;
+        const BbInsn *in = &list[i].in;
+        const int m = in->mnemonic;
+        if (m == M(CALL) || m == M(JMP) || m == M(RET) || tso_is_cond_branch(m) ||
+            m == M(INVALID) || m == M(UD2) || m == M(HLT))
+            break;
+        if (m == M(MOV) && in->count == 2 && in->op[0].type == OP_MEM && in->op[0].size == 8 &&
+            !in->op[0].segment && in->op[0].index == 0xff && !in->lock &&
+            in->op[1].type == OP_REG && in->op[1].kind == RK_GPR && in->op[1].size == 8 &&
+            in->op[1].reg < 16 && ((val_mask >> in->op[1].reg) & 1u)) {
+            const BbOp *d = &in->op[0];
+            if ((use_rbp && d->base == RBP) || (!use_rbp && d->base == RSP)) {
+                if (d->disp >= frame_lo && d->disp + 8 <= frame_hi) {
+                    if (store_idx != SIZE_MAX) return; /* ambiguous multiple canary stores */
+                    store_idx = i;
+                    cdisp = d->disp;
+                }
+            }
+            continue;
+        }
+        if (m == M(MOV) && in->count == 2 && in->op[0].type == OP_REG && in->op[0].kind == RK_GPR &&
+            in->op[0].size == 8 && in->op[0].reg < 16 && in->op[1].type == OP_MEM &&
+            in->op[1].size == 8 && !in->op[1].segment && in->op[1].index == 0xff) {
+            const int dreg = in->op[0].reg;
+            const BbOp *src = &in->op[1];
+            if (src->base == 0xfe && list[i].off + in->length + (uint64_t)src->disp == guard_got) {
+                ptr_mask |= (uint16_t)(1u << dreg);
+                val_mask &= (uint16_t)~(1u << dreg);
+                continue;
+            }
+            if (src->base < 16 && src->disp == 0 && ((ptr_mask >> src->base) & 1u)) {
+                val_mask |= (uint16_t)(1u << dreg);
+                ptr_mask &= (uint16_t)~(1u << dreg);
+                continue;
+            }
+            ptr_mask &= (uint16_t)~(1u << dreg);
+            val_mask &= (uint16_t)~(1u << dreg);
+            continue;
+        }
+        if (in->count >= 1 && in->op[0].type == OP_REG && in->op[0].kind == RK_GPR && in->op[0].reg < 16 &&
+            m != M(CMP) && m != M(TEST) && m != M(BT)) {
+            ptr_mask &= (uint16_t)~(1u << in->op[0].reg);
+            val_mask &= (uint16_t)~(1u << in->op[0].reg);
+        }
+    }
+    if (store_idx == SIZE_MAX) return;
+    /* Verify across the entire function: never overwritten again, never address-taken, never locked. */
+    for (size_t i = 0; i < count; ++i) {
+        if (i == store_idx) continue;
+        const BbInsn *in = &list[i].in;
+        const int m = in->mnemonic;
+        if (tso_is_string_insn(in)) return;
+        for (int k = 0; k < in->count && k < 5; ++k) {
+            const BbOp *op = &in->op[k];
+            if (tso_is_reg(op, RSP) &&
+                !(fp_valid && i == 1 && k == 1 && m == M(MOV)) &&
+                !(k == 0 && (m == M(SUB) || m == M(ADD) || m == M(AND))) &&
+                !(fp_valid && m == M(MOV) && in->count == 2 && k == 0 &&
+                  tso_is_reg(&in->op[1], RBP))) {
+                return; /* direct copy/escape of RSP */
+            }
+            if (fp_valid && tso_is_reg(op, RBP) &&
+                !(i == 0 && k == 0 && m == M(PUSH)) &&
+                !(i == 1 && k == 0 && m == M(MOV)) &&
+                !(m == M(POP) && k == 0) &&
+                !(m == M(MOV) && in->count == 2 && k == 1 &&
+                  tso_is_reg(&in->op[0], RSP))) {
+                return; /* direct copy/escape of RBP */
+            }
+            if (op->type == OP_AGEN) {
+                const int touches_rsp = (op->base == RSP || op->index == RSP);
+                const int touches_rbp = fp_valid && (op->base == RBP || op->index == RBP);
+                if (!touches_rsp && !touches_rbp) continue;
+                if (saw_and_align && touches_rbp) return;
+                if (op->segment || op->index != 0xff) return;
+                int64_t lo = 0;
+                if (use_rbp && op->base == RBP) lo = op->disp;
+                else if (use_rbp && op->base == RSP) lo = -(int64_t)frame_bottom + op->disp;
+                else if (!use_rbp && op->base == RSP) lo = op->disp;
+                else return;
+                if (lo < cdisp + 8) return;
+                continue;
+            }
+            if (op->type != OP_MEM) continue;
+            int64_t lo = 0, hi = 0;
+            if (!tso_mem_slot_range(op, use_rbp, !use_rbp, frame_bottom, &lo, &hi)) continue;
+            if (lo < cdisp + 8 && hi > cdisp) {
+                if (op->segment || in->lock) return;
+                if (m == M(XCHG) || m == M(XADD) || m == M(CMPXCHG) ||
+                    m == M(CMPXCHG8B) || m == M(CMPXCHG16B))
+                    return;
+                if (k == 0 && !tso_is_readonly_mem_insn(m)) return;
+            }
+        }
+    }
+    info->has_canary_slot = 1;
+    info->canary_use_rbp = use_rbp;
+    info->canary_disp = cdisp;
+}
+
+static inline TsoStackInfo analyze_stack_frame_ip_guard(const TsoInsn *list, size_t count,
+                                                        const uint64_t *targets, size_t target_count,
+                                                        const TsoPatchSpan *patches, size_t patch_count,
+                                                        int computed_jump, uint64_t fn_start,
+                                                        uint64_t fn_end,
+                                                        const uint8_t *is_noret_call, int has_interp,
+                                                        TsoCalleeNoEscapeFn callee_noescape,
+                                                        void *callee_ctx,
+                                                        const uint64_t *jt_targets,
+                                                        size_t jt_target_count,
+                                                        int all_jt_bounds_verified,
+                                                        uint64_t guard_got) {
+    TsoStackInfo info;
+    memset(&info, 0, sizeof(info));
     if (!list || count == 0) return info;
 
     int fp_candidate = !computed_jump && count >= 2 &&
@@ -1292,6 +1607,25 @@ static inline TsoStackInfo analyze_stack_frame_ip(const TsoInsn *list, size_t co
         }
     }
 
+    int has_any_non_noret_call = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (list[i].in.mnemonic == M(CALL) && !(is_noret_call && is_noret_call[i])) {
+            has_any_non_noret_call = 1;
+            break;
+        }
+    }
+    if (!full_ok || (soft_escape && !leaf_lea_priv)) {
+        if (full_ok && !has_interp && !computed_jump && patch_count == 0 &&
+            !has_unverified_ind_jmp && !has_hard_dangerous && !has_body_rsp_mod &&
+            frame_depth_ok && in_tail_arr) {
+            tso_compute_spill_band(list, count, fp_candidate, callee_saved_bytes, pro_push_end,
+                                   fn_start, fn_end, is_noret_call, in_tail_arr,
+                                   callee_noescape, callee_ctx, jt_targets, jt_target_count,
+                                   all_jt_bounds_verified, frame_depth_ok, pro_depth,
+                                   saw_and_align, has_body_rsp_mod, has_any_non_noret_call, &info);
+        }
+    }
+
     if (in_tail_arr && in_tail_arr != stack_tail_buf) free(in_tail_arr);
 
     if (full_ok && (!soft_escape || leaf_lea_priv)) {
@@ -1310,7 +1644,30 @@ static inline TsoStackInfo analyze_stack_frame_ip(const TsoInsn *list, size_t co
         info.pro_push_end = pro_push_end;
         info.callee_saved_bytes = callee_saved_bytes;
     }
+    if (!info.stack_private && guard_got && !has_interp && !computed_jump && patch_count == 0 &&
+        !has_unverified_ind_jmp && !has_hard_dangerous && !has_body_rsp_mod && frame_depth_ok) {
+        tso_detect_canary_slot(list, count, targets, target_count, guard_got,
+                               fp_candidate, saw_and_align, callee_saved_bytes,
+                               pro_depth, has_body_rsp_mod, (int)patch_count, &info);
+    }
     return info;
+}
+
+static inline TsoStackInfo analyze_stack_frame_ip(const TsoInsn *list, size_t count,
+                                                  const uint64_t *targets, size_t target_count,
+                                                  const TsoPatchSpan *patches, size_t patch_count,
+                                                  int computed_jump, uint64_t fn_start,
+                                                  uint64_t fn_end,
+                                                  const uint8_t *is_noret_call, int has_interp,
+                                                  TsoCalleeNoEscapeFn callee_noescape,
+                                                  void *callee_ctx,
+                                                  const uint64_t *jt_targets,
+                                                  size_t jt_target_count,
+                                                  int all_jt_bounds_verified) {
+    return analyze_stack_frame_ip_guard(list, count, targets, target_count, patches, patch_count,
+                                        computed_jump, fn_start, fn_end, is_noret_call, has_interp,
+                                        callee_noescape, callee_ctx, jt_targets, jt_target_count,
+                                        all_jt_bounds_verified, 0);
 }
 
 static inline TsoStackInfo analyze_stack_frame_ex(const TsoInsn *list, size_t count,
@@ -1403,18 +1760,28 @@ static inline int tso_is_callee_save_insn(TsoStackInfo info, const TsoInsn *list
 }
 
 static inline int tso_op_is_priv_stack(TsoStackInfo info, const BbOp *op) {
-    if (!info.stack_private || op->type != OP_MEM || op->segment || op->index != 0xff || op->size == 0)
+    if (op->type != OP_MEM || op->segment || op->index != 0xff || op->size == 0)
         return 0;
-    if (op->base == RBP && info.fp_valid) {
-        const int64_t d = op->disp;
-        return d < 0 && d >= -0x1000000 && d + (int64_t)op->size <= 0;
+    const int64_t d = op->disp;
+    if (info.stack_private) {
+        if (op->base == RBP && info.fp_valid)
+            return d < 0 && d >= -0x1000000 && d + (int64_t)op->size <= 0;
+        if (op->base == RSP) {
+            if (info.frame_depth > 0 && d >= 0 && (uint64_t)d < info.frame_depth &&
+                (uint64_t)op->size <= info.frame_depth - (uint64_t)d)
+                return 1;
+            if (info.is_leaf && d >= -128 && d < 0 && d + (int64_t)op->size <= 0)
+                return 1;
+        }
+        return 0;
     }
-    if (op->base == RSP) {
-        const int64_t d = op->disp;
-        if (info.frame_depth > 0 && d >= 0 && (uint64_t)d < info.frame_depth &&
-            (uint64_t)op->size <= info.frame_depth - (uint64_t)d)
-            return 1;
-        if (info.is_leaf && d >= -128 && d < 0 && d + (int64_t)op->size <= 0)
+    if (info.has_canary_slot && op->size == 8 && d == info.canary_disp &&
+        ((info.canary_use_rbp && op->base == RBP) || (!info.canary_use_rbp && op->base == RSP))) {
+        return 1;
+    }
+    if (info.has_priv_spill_band &&
+        ((info.spill_use_rbp && op->base == RBP) || (!info.spill_use_rbp && op->base == RSP))) {
+        if (d >= info.spill_lo && d + (int64_t)op->size <= info.spill_hi)
             return 1;
     }
     return 0;

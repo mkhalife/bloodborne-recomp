@@ -1830,6 +1830,256 @@ static void test_redzone_spill_with_call(void) {
     assert(s.stack_private == 1 && s.is_leaf == 1 && s.leaf_lea_private == 1);
 }
 
+static void test_spill_band_and_canary_slot(void) {
+    /* 1. Positive (RBP-relative): escaping LEA [rbp - 0x40] passed to CALL; spill at [rbp - 0x48]
+     *    and [rbp - 0x60] are strictly below -0x40 and private; [rbp - 0x40], [rbp - 0x38], and
+     *    straddling [rbp - 0x44, +8) are NOT private. */
+    TsoInsn rbp_band[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x0c, M(MOV), 2, mk_mem(RBP, -0x48, 8), mk_reg(RAX, 8)),
+        mk_in(0x10, M(MOV), 2, mk_mem(RBP, -0x60, 16), mk_reg(RAX, 8)),
+        mk_in(0x14, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x40)),
+        mk_in(0x18, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x1c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x20, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x24, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sb = analyze_stack_frame(rbp_band, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28);
+    assert(sb.stack_private == 0 && sb.has_priv_spill_band == 1 && sb.spill_use_rbp == 1);
+    assert(sb.spill_lo == -0x80 && sb.spill_hi == -0x40);
+    BbOp ok1 = mk_mem(RBP, -0x48, 8);
+    BbOp ok2 = mk_mem(RBP, -0x80, 16);
+    BbOp bad_at = mk_mem(RBP, -0x40, 8);
+    BbOp bad_above = mk_mem(RBP, -0x38, 8);
+    BbOp bad_straddle = mk_mem(RBP, -0x44, 8);
+    BbOp bad_below = mk_mem(RBP, -0x88, 8);
+    assert(tso_op_is_priv_stack(sb, &ok1) == 1);
+    assert(tso_op_is_priv_stack(sb, &ok2) == 1);
+    assert(tso_op_is_priv_stack(sb, &bad_at) == 0);
+    assert(tso_op_is_priv_stack(sb, &bad_above) == 0);
+    assert(tso_op_is_priv_stack(sb, &bad_straddle) == 0);
+    assert(tso_op_is_priv_stack(sb, &bad_below) == 0);
+
+    /* 2. Positive (RSP-relative + outgoing-arg exclusion): [rsp + 0] and [rsp + 0x20] written before
+     *    CALL are both excluded (gap > 16B still treated as outgoing args below 0x80); spill at
+     *    [rsp + 0x40] below escaping LEA [rsp + 0x80] IS private. */
+    TsoInsn rsp_band[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0xc0, 4)),
+        mk_in(0x04, M(MOV), 2, mk_mem(RSP, 0x00, 8), mk_reg(RAX, 8)),
+        mk_in(0x08, M(MOV), 2, mk_mem(RSP, 0x20, 8), mk_reg(RBX, 8)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 0x80)),
+        mk_in(0x10, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x14, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0xc0, 4)),
+        mk_in(0x18, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sr = analyze_stack_frame(rsp_band, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c);
+    assert(sr.stack_private == 0 && sr.has_priv_spill_band == 1 && sr.spill_use_rbp == 0);
+    assert(sr.spill_lo == 0x28 && sr.spill_hi == 0x80);
+    BbOp out0 = mk_mem(RSP, 0x00, 8);
+    BbOp out_straddle = mk_mem(RSP, 0x04, 8);
+    BbOp out20 = mk_mem(RSP, 0x20, 8);
+    BbOp sp40 = mk_mem(RSP, 0x40, 8);
+    BbOp esc80 = mk_mem(RSP, 0x80, 8);
+    assert(tso_op_is_priv_stack(sr, &out0) == 0);
+    assert(tso_op_is_priv_stack(sr, &out_straddle) == 0);
+    assert(tso_op_is_priv_stack(sr, &out20) == 0);
+    assert(tso_op_is_priv_stack(sr, &sp40) == 1);
+    assert(tso_op_is_priv_stack(sr, &esc80) == 0);
+
+    /* 2b. Adversarial: RSP-relative write starting at [rsp + 0x10] (no [rsp + 0] write) still excluded. */
+    rsp_band[1] = mk_in(0x04, M(MOV), 2, mk_mem(RSP, 0x10, 8), mk_reg(RAX, 8));
+    rsp_band[2] = mk_in(0x08, M(NOP), 0, none_op(), none_op());
+    TsoStackInfo sr_off10 = analyze_stack_frame(rsp_band, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c);
+    assert(sr_off10.has_priv_spill_band == 1 && sr_off10.spill_lo == 0x18 && sr_off10.spill_hi == 0x80);
+
+    /* 3. Non-escaping LEA at [rbp - 0x60] ignored when callee_noescape is known (so spill_hi stays
+     *    -0x40), and conservatively kept as -0x60 when callee_noescape is NULL. */
+    TsoInsn non_esc_low[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RBP, -0x60)),
+        mk_in(0x10, M(MOV), 2, mk_mem(RAX, 0, 8), mk_reg(RSI, 8)),
+        mk_in(0x14, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x40)),
+        mk_in(0x18, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x1c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x20, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x24, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo snl_null = analyze_stack_frame(non_esc_low, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28);
+    assert(snl_null.stack_private == 0 && snl_null.has_priv_spill_band == 1 && snl_null.spill_hi == -0x60);
+    TsoStackInfo snl = analyze_stack_frame_ip(non_esc_low, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28,
+                                              NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0);
+    assert(snl.stack_private == 0 && snl.has_priv_spill_band == 1 && snl.spill_hi == -0x40);
+
+    /* 4. Adversarial negative: subtracting from escaping LEA disables spill band. */
+    TsoInsn neg_arith[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x40)),
+        mk_in(0x10, M(SUB), 2, mk_reg(RDI, 8), mk_imm(0x10, 4)),
+        mk_in(0x14, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x18, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x1c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x20, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(neg_arith, 9, NULL, 0, NULL, 0, 0, 0x00, 0x24).has_priv_spill_band == 0);
+
+    /* 4b. Adversarial negative: neg_arith above min_esc_disp (lea rdi, [rbp+0x10]; sub rdi, 0x20; call)
+     *     must still disable spill band. */
+    TsoInsn neg_arith_above[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x0c, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, 0x10)),
+        mk_in(0x10, M(SUB), 2, mk_reg(RDI, 8), mk_imm(0x20, 4)),
+        mk_in(0x14, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x18, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x1c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x20, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(neg_arith_above, 9, NULL, 0, NULL, 0, 0, 0x00, 0x24).has_priv_spill_band == 0);
+
+    /* 5. Adversarial negative: indexed stack LEA disables spill band. */
+    BbOp idx_lea = mk_agen(RBP, -0x40);
+    idx_lea.index = RAX;
+    idx_lea.scale = 1;
+    rbp_band[5] = mk_in(0x14, M(LEA), 2, mk_reg(RDI, 8), idx_lea);
+    assert(analyze_stack_frame(rbp_band, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28).has_priv_spill_band == 0);
+    rbp_band[5] = mk_in(0x14, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x40));
+
+    /* 6. Adversarial negative: AVX-aligned frame with RBP LEA disables spill band. */
+    TsoInsn avx_rbp_lea[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1)),
+        mk_in(0x0c, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x10, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, -0x20)),
+        mk_in(0x14, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x18, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, 0)),
+        mk_in(0x1c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x20, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame(avx_rbp_lea, 9, NULL, 0, NULL, 0, 0, 0x00, 0x24).has_priv_spill_band == 0);
+
+    /* 7. Adversarial negative: AND-down on escaping LEA disables spill band. */
+    neg_arith[4] = mk_in(0x10, M(AND), 2, mk_reg(RDI, 8), mk_imm(-16, 4));
+    assert(analyze_stack_frame(neg_arith, 9, NULL, 0, NULL, 0, 0, 0x00, 0x24).has_priv_spill_band == 0);
+
+    /* 8. Adversarial negative: contiguous outgoing args [rsp+0], [rsp+8], [rsp+0x10] all excluded. */
+    TsoInsn multi_out[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x04, M(MOV), 2, mk_mem(RSP, 0x00, 8), mk_reg(RAX, 8)),
+        mk_in(0x08, M(MOV), 2, mk_mem(RSP, 0x08, 8), mk_reg(RBX, 8)),
+        mk_in(0x0c, M(MOV), 2, mk_mem(RSP, 0x10, 8), mk_reg(RCX, 8)),
+        mk_in(0x10, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 0x40)),
+        mk_in(0x14, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x18, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x1c, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo smo = analyze_stack_frame(multi_out, 8, NULL, 0, NULL, 0, 0, 0x00, 0x20);
+    assert(smo.has_priv_spill_band == 1 && smo.spill_lo == 0x18 && smo.spill_hi == 0x40);
+
+    /* 9. Canary slot positive & negative tests. */
+    const uint64_t guard_got = 0x50000;
+    BbOp rip_guard = mk_mem(0xfe, (int64_t)(guard_got - (0x0c + 4)), 8);
+    BbOp guard_deref = mk_mem(RAX, 0, 8);
+    BbOp rip_guard2 = mk_mem(0xfe, (int64_t)(guard_got - (0x24 + 4)), 8);
+    TsoInsn canary_ok[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x0c, M(MOV), 2, mk_reg(RAX, 8), rip_guard),
+        mk_in(0x10, M(MOV), 2, mk_reg(RAX, 8), guard_deref),
+        mk_in(0x14, M(MOV), 2, mk_mem(RBP, -8, 8), mk_reg(RAX, 8)),
+        mk_in(0x18, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, 0x10)),
+        mk_in(0x1c, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x20, M(NOP), 0, none_op(), none_op()),
+        mk_in(0x24, M(MOV), 2, mk_reg(RAX, 8), rip_guard2),
+        mk_in(0x28, M(MOV), 2, mk_reg(RAX, 8), guard_deref),
+        mk_in(0x2c, M(CMP), 2, mk_reg(RAX, 8), mk_mem(RBP, -8, 8)),
+        mk_in(0x30, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x34, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x38, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sc = analyze_stack_frame_ip_guard(canary_ok, 15, NULL, 0, NULL, 0, 0,
+                                                   0x00, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
+    assert(sc.stack_private == 0 && sc.has_canary_slot == 1 && sc.canary_use_rbp == 1 && sc.canary_disp == -8);
+    BbOp can_op = mk_mem(RBP, -8, 8);
+    BbOp can_4 = mk_mem(RBP, -8, 4);
+    BbOp esc_p10 = mk_mem(RBP, 0x10, 8);
+    TsoStackInfo sc_only = sc;
+    sc_only.has_priv_spill_band = 0;
+    assert(tso_op_is_priv_stack(sc_only, &can_op) == 1);
+    assert(tso_op_is_priv_stack(sc_only, &can_4) == 0);
+    assert(tso_op_is_priv_stack(sc, &esc_p10) == 0);
+
+    /* Negative canary: overwritten in body -> rejected. */
+    canary_ok[8] = mk_in(0x20, M(MOV), 2, mk_mem(RBP, -8, 8), mk_reg(RBX, 8));
+    TsoStackInfo sc_ow = analyze_stack_frame_ip_guard(canary_ok, 15, NULL, 0, NULL, 0, 0,
+                                                      0x00, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
+    assert(sc_ow.has_canary_slot == 0);
+
+    /* Negative canary: address-taken via LEA [rbp - 8] -> rejected. */
+    canary_ok[8] = mk_in(0x20, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RBP, -8));
+    TsoStackInfo sc_lea = analyze_stack_frame_ip_guard(canary_ok, 15, NULL, 0, NULL, 0, 0,
+                                                       0x00, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
+    assert(sc_lea.has_canary_slot == 0);
+
+    /* Negative canary: address-taken below canary via LEA [rbp - 0x40] -> rejected. */
+    canary_ok[8] = mk_in(0x20, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RBP, -0x40));
+    TsoStackInfo sc_below = analyze_stack_frame_ip_guard(canary_ok, 15, NULL, 0, NULL, 0, 0,
+                                                         0x00, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
+    assert(sc_below.has_canary_slot == 0);
+
+    /* Negative canary: GPR copy of RBP -> rejected. */
+    canary_ok[8] = mk_in(0x20, M(MOV), 2, mk_reg(RBX, 8), mk_reg(RBP, 8));
+    TsoStackInfo sc_rbp = analyze_stack_frame_ip_guard(canary_ok, 15, NULL, 0, NULL, 0, 0,
+                                                       0x00, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
+    assert(sc_rbp.has_canary_slot == 0);
+
+    /* Negative canary: GPR copy of RSP -> rejected. */
+    canary_ok[8] = mk_in(0x20, M(MOV), 2, mk_reg(RBX, 8), mk_reg(RSP, 8));
+    TsoStackInfo sc_rsp = analyze_stack_frame_ip_guard(canary_ok, 15, NULL, 0, NULL, 0, 0,
+                                                       0x00, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
+    assert(sc_rsp.has_canary_slot == 0);
+
+    /* Negative canary: PUSH rsp -> rejected. */
+    canary_ok[8] = mk_in(0x20, M(PUSH), 1, mk_reg(RSP, 8), none_op());
+    TsoStackInfo sc_prsp = analyze_stack_frame_ip_guard(canary_ok, 15, NULL, 0, NULL, 0, 0,
+                                                        0x00, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
+    assert(sc_prsp.has_canary_slot == 0);
+
+    /* Negative canary: string op (rep stosb) -> rejected. */
+    canary_ok[8] = mk_in(0x20, M(STOSB), 0, none_op(), none_op());
+    canary_ok[8].in.rep = 1;
+    TsoStackInfo sc_stos = analyze_stack_frame_ip_guard(canary_ok, 15, NULL, 0, NULL, 0, 0,
+                                                        0x00, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
+    assert(sc_stos.has_canary_slot == 0);
+
+    /* Negative canary: AVX-aligned frame with RBP-relative OP_AGEN -> rejected. */
+    TsoInsn canary_avx_rbp[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1)),
+        mk_in(0x0c, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x10, M(MOV), 2, mk_reg(RAX, 8), mk_mem(0xfe, (int64_t)(guard_got - (0x10 + 4)), 8)),
+        mk_in(0x14, M(MOV), 2, mk_reg(RAX, 8), guard_deref),
+        mk_in(0x18, M(MOV), 2, mk_mem(RSP, 0x38, 8), mk_reg(RAX, 8)),
+        mk_in(0x1c, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RBP, 0x10)),
+        mk_in(0x20, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x24, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, 0)),
+        mk_in(0x28, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x2c, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sc_avx = analyze_stack_frame_ip_guard(canary_avx_rbp, 12, NULL, 0, NULL, 0, 0,
+                                                       0x00, 0x30, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
+    assert(sc_avx.has_canary_slot == 0);
+}
+
 int main(void) {
     test_pure_fp_and_bounds();
     test_lea_and_rsp_escapes();
@@ -1856,6 +2106,7 @@ int main(void) {
     test_avx_aligned_spill_taint();
     test_redzone_spill_with_call();
     test_large_func_over_4096();
+    test_spill_band_and_canary_slot();
     puts("test_tso_stack: PASS");
     return 0;
 }

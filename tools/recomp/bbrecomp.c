@@ -48,15 +48,21 @@ static uint64_t stack_chk_guard_got;
 static int has_stack_chk_guard_got;
 static int v16_enabled = 1;
 static int use_v16;
+static int use_xh;
+static int tso_spill_band_enabled = 1;
 static uint64_t *jt_ro_loads;
 static size_t jt_ro_load_count, jt_ro_load_cap;
 static uint32_t guard_ptr_mask;
-static uint64_t v16_funcs, bbvec_funcs, vst_st_downgraded, ret_blocks_cloned;
+static uint64_t v16_funcs, v16_zero_ymm_funcs, v16_xh_funcs, bbvec_funcs, vst_st_downgraded, ret_blocks_cloned;
 static uint64_t cs_verified_funcs, cs_calls_preserved;
+static uint64_t no_vec_verified_funcs, no_vec_calls_preserved;
 static uint64_t noescape_fn_count;
+static uint64_t spill_band_funcs, canary_slot_funcs;
 static uint8_t *cs_verified;
+static uint8_t *no_vec_verified;
 static uint8_t *param_noescape;
 static int bbrecomp_has_cs_verified(uint64_t t);
+static int bbrecomp_has_no_vec_verified(uint64_t t);
 static int is_jt_ro_load(uint64_t off) {
     for (size_t i = 0; i < jt_ro_load_count; ++i)
         if (jt_ro_loads[i] == off) return 1;
@@ -535,6 +541,28 @@ static const char *vld_op_fn(uint64_t off, const BbInsn *in, const BbOp *op, int
     return vld_fn(0, stack);
 }
 
+static const char *vld32_op_fn(uint64_t off, const BbInsn *in, const BbOp *op, int stack) {
+    if (!func_ordered && op->base == 0xfe && is_redirect_site(off, NULL)) {
+        tso_count(&tso_mem.live);
+        return "rc_v32_ld_plain_into";
+    }
+    int is_const = 0;
+    if (rip_ro_ex(off, in, op, &is_const)) {
+        tso_count(&tso_mem.ro);
+        if (is_const) ++tso_mem.ro_const;
+        return is_const ? "rc_v32_ld_ro_const_into" : "rc_v32_ld_ro_into";
+    }
+    if (!func_ordered) { tso_count(&tso_mem.func); return "rc_v32_ld_plain_into"; }
+    if (stack & TSO_STACK_PRIV) { tso_count(&tso_mem.stack); return "rc_v32_ld_plain_into"; }
+    tso_count(NULL);
+    return "rc_v32_ld_into";
+}
+static const char *vst32_fn(int stack) {
+    if (!func_ordered) { tso_count(&tso_mem.func); return "rc_v32_st_plain"; }
+    if (stack & TSO_STACK_PRIV) { tso_count(&tso_mem.stack); return "rc_v32_st_plain"; }
+    tso_count(NULL);
+    return "rc_v32_st";
+}
 /* The address of a memory operand (image offsets for rip-relative); 0: not translatable. */
 static int address(uint64_t off, const BbInsn *in, const BbOp *op, Str *s, int *stack) {
     if (op->segment) return 0;
@@ -751,35 +779,35 @@ static void emit_direct_import_body(DirectImportKind di) {
     case DI_I3_I32:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint64_t, uint64_t))(uintptr_t)fp)(r[RDI], r[RSI], r[RDX]);"); break;
     case DI_I3_U64:  emit("r[RAX] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t))(uintptr_t)fp)(r[RDI], r[RSI], r[RDX]);"); break;
     case DI_F1:
-        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0]), 0.0f, 0.0f, 0.0f});");
+        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0]), 0.0f, 0.0f, 0.0f});%s", use_xh ? " xh[0] = rc_v16_zero();" : "");
         else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float))(uintptr_t)fp)(xmm[0].f[0]); rc_vset(&xmm[0], rv, 16, 1);");
         break;
     case DI_F2:
-        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float, float))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0], rc_v16_as_f(xv[1])[0]), 0.0f, 0.0f, 0.0f});");
+        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float, float))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0], rc_v16_as_f(xv[1])[0]), 0.0f, 0.0f, 0.0f});%s", use_xh ? " xh[0] = rc_v16_zero();" : "");
         else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, float))(uintptr_t)fp)(xmm[0].f[0], xmm[1].f[0]); rc_vset(&xmm[0], rv, 16, 1);");
         break;
     case DI_FSIN:
-        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float, uint32_t))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0], (uint32_t)r[RDI]), 0.0f, 0.0f, 0.0f});");
+        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float, uint32_t))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0], (uint32_t)r[RDI]), 0.0f, 0.0f, 0.0f});%s", use_xh ? " xh[0] = rc_v16_zero();" : "");
         else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, uint32_t))(uintptr_t)fp)(xmm[0].f[0], (uint32_t)r[RDI]); rc_vset(&xmm[0], rv, 16, 1);");
         break;
     case DI_FLOG:
-        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float, int32_t))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0], (int32_t)r[RDI]), 0.0f, 0.0f, 0.0f});");
+        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float, int32_t))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0], (int32_t)r[RDI]), 0.0f, 0.0f, 0.0f});%s", use_xh ? " xh[0] = rc_v16_zero();" : "");
         else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, int32_t))(uintptr_t)fp)(xmm[0].f[0], (int32_t)r[RDI]); rc_vset(&xmm[0], rv, 16, 1);");
         break;
     case DI_MODFF:
-        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float, uint64_t))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0], r[RDI]), 0.0f, 0.0f, 0.0f});");
+        if (use_v16) emit("xv[0] = rc_v16_from_f((rc_v4f){((float (*)(float, uint64_t))(uintptr_t)fp)(rc_v16_as_f(xv[0])[0], r[RDI]), 0.0f, 0.0f, 0.0f});%s", use_xh ? " xh[0] = rc_v16_zero();" : "");
         else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.f[0] = ((float (*)(float, uint64_t))(uintptr_t)fp)(xmm[0].f[0], r[RDI]); rc_vset(&xmm[0], rv, 16, 1);");
         break;
     case DI_D1:
-        if (use_v16) emit("xv[0] = rc_v16_from_d((rc_v2d){((double (*)(double))(uintptr_t)fp)(rc_v16_as_d(xv[0])[0]), 0.0});");
+        if (use_v16) emit("xv[0] = rc_v16_from_d((rc_v2d){((double (*)(double))(uintptr_t)fp)(rc_v16_as_d(xv[0])[0]), 0.0});%s", use_xh ? " xh[0] = rc_v16_zero();" : "");
         else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.fd[0] = ((double (*)(double))(uintptr_t)fp)(xmm[0].fd[0]); rc_vset(&xmm[0], rv, 16, 1);");
         break;
     case DI_D2:
-        if (use_v16) emit("xv[0] = rc_v16_from_d((rc_v2d){((double (*)(double, double))(uintptr_t)fp)(rc_v16_as_d(xv[0])[0], rc_v16_as_d(xv[1])[0]), 0.0});");
+        if (use_v16) emit("xv[0] = rc_v16_from_d((rc_v2d){((double (*)(double, double))(uintptr_t)fp)(rc_v16_as_d(xv[0])[0], rc_v16_as_d(xv[1])[0]), 0.0});%s", use_xh ? " xh[0] = rc_v16_zero();" : "");
         else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.fd[0] = ((double (*)(double, double))(uintptr_t)fp)(xmm[0].fd[0], xmm[1].fd[0]); rc_vset(&xmm[0], rv, 16, 1);");
         break;
     case DI_MODF:
-        if (use_v16) emit("xv[0] = rc_v16_from_d((rc_v2d){((double (*)(double, uint64_t))(uintptr_t)fp)(rc_v16_as_d(xv[0])[0], r[RDI]), 0.0});");
+        if (use_v16) emit("xv[0] = rc_v16_from_d((rc_v2d){((double (*)(double, uint64_t))(uintptr_t)fp)(rc_v16_as_d(xv[0])[0], r[RDI]), 0.0});%s", use_xh ? " xh[0] = rc_v16_zero();" : "");
         else emit("BbVec rv; memset(&rv, 0, sizeof(rv)); rv.fd[0] = ((double (*)(double, uint64_t))(uintptr_t)fp)(xmm[0].fd[0], r[RDI]); rc_vset(&xmm[0], rv, 16, 1);");
         break;
     case DI_GNM_POP: emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t, uint32_t))(uintptr_t)fp)(r[RDI], (uint32_t)r[RSI]);"); break;
@@ -1029,7 +1057,20 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
             const uint64_t t = off + (uint64_t)d->disp;
             if (annotation(t)) emit("/* %s */ ", annotation(t));
             if (is_recompiled(t)) {
-                if (!snippet_mode && !trace_points && bbrecomp_has_cs_verified(t)) {
+                const int cs_ok = !snippet_mode && !trace_points && bbrecomp_has_cs_verified(t);
+                const int nv_ok = !snippet_mode && !trace_points && bbrecomp_has_no_vec_verified(t);
+                if (cs_ok && nv_ok && !noret) {
+                    ++cs_calls_preserved;
+                    ++no_vec_calls_preserved;
+                    emit("{ extern RcFn d_%" PRIx64 "; const RcFn fn = d_%" PRIx64 "; @s if (__builtin_expect(fn != 0, 1)) { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
+                         "ull); c->rip = B + 0x%" PRIx64 "ull; fn(c); } else { @v api->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64
+                         "ull); @c @V } @M fl = c->flags; fk = FK_CPU; }\n", t, t, st_ret_fn(), next, t, t, next);
+                } else if (nv_ok && !noret) {
+                    ++no_vec_calls_preserved;
+                    emit("{ extern RcFn d_%" PRIx64 "; const RcFn fn = d_%" PRIx64 "; @s if (__builtin_expect(fn != 0, 1)) { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
+                         "ull); c->rip = B + 0x%" PRIx64 "ull; fn(c); } else { @v api->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64
+                         "ull); @V } @N fl = c->flags; fk = FK_CPU; }\n", t, t, st_ret_fn(), next, t, t, next);
+                } else if (cs_ok) {
                     ++cs_calls_preserved;
                     emit("{ extern RcFn d_%" PRIx64 "; const RcFn fn = d_%" PRIx64 "; " SPILL " if (__builtin_expect(fn != 0, 1)) { c->r[RSP] -= 8; %s(c->r[RSP], 8, B + 0x%" PRIx64
                          "ull); c->rip = B + 0x%" PRIx64 "ull; fn(c); } else { api->call(c, B + 0x%" PRIx64 "ull, B + 0x%" PRIx64
@@ -1187,8 +1228,12 @@ static int vread(uint64_t off, const BbInsn *in, const BbOp *op, Str *v) {
 /* A statement writing BbVec `v` (`bytes` of it to a register; converts to xv[] when use_v16 is active). */
 static int vwrite(uint64_t off, const BbInsn *in, const BbOp *op, const char *v, int bytes, Str *s) {
     if (vreg(op)) {
-        if (use_v16) *s = str("xv[%d] = rc_v16_from_vec(%s);", op->reg, v);
-        else *s = str("rc_vset(&xmm[%d], %s, %d, %d);", op->reg, v, bytes, in->vex ? 1 : 0);
+        if (use_v16) {
+            if (use_xh) *s = str("xv[%d] = rc_v16_from_vec(%s); xh[%d] = rc_v16_zero();", op->reg, v, op->reg);
+            else *s = str("xv[%d] = rc_v16_from_vec(%s);", op->reg, v);
+        } else {
+            *s = str("rc_vset(&xmm[%d], %s, %d, %d);", op->reg, v, bytes, in->vex ? 1 : 0);
+        }
         return 1;
     }
     if (op->type == OP_MEM) {
@@ -1222,7 +1267,11 @@ static int v16read(uint64_t off, const BbInsn *in, const BbOp *op, Str *v) {
 }
 
 static int v16write(uint64_t off, const BbInsn *in, const BbOp *op, const char *v, Str *s) {
-    if (vreg(op)) { *s = str("xv[%d] = %s;", op->reg, v); return 1; }
+    if (vreg(op)) {
+        if (use_xh) *s = str("xv[%d] = %s; xh[%d] = rc_v16_zero();", op->reg, v, op->reg);
+        else *s = str("xv[%d] = %s;", op->reg, v);
+        return 1;
+    }
     if (op->type == OP_MEM) {
         Str a;
         int stack;
@@ -1264,8 +1313,219 @@ static int vbinary(uint64_t off, const BbInsn *in, int lanes, int bytes, int zer
     return 1;
 }
 
+static int translate_vector_v16_256(uint64_t off, const BbInsn *in) {
+    const int m = in->mnemonic;
+    Str a, b, ad, s;
+    int stack = 0;
+    /* Handle zero-idiom YMM (Phase 4a, !use_xh) and VZEROUPPER/VZEROALL in both modes. */
+    if (m == M(VZEROUPPER)) {
+        emit("{");
+        for (int k = 0; k < 16; ++k) {
+            if (use_xh && (vused >> k & 1)) emit(" xh[%d] = rc_v16_zero();", k);
+            else emit(" c->v[%d].q[2] = 0; c->v[%d].q[3] = 0;", k, k);
+        }
+        emit(" }\n");
+        return 1;
+    }
+    if (m == M(VZEROALL)) {
+        emit("{");
+        for (int k = 0; k < 16; ++k) {
+            if (vused >> k & 1) {
+                emit(" xv[%d] = rc_v16_zero();", k);
+                if (use_xh) emit(" xh[%d] = rc_v16_zero();", k);
+            } else {
+                emit(" memset(&c->v[%d], 0, 32);", k);
+            }
+        }
+        emit(" }\n");
+        return 1;
+    }
+    if (!use_xh) {
+        /* Phase 4a: provably-zero YMM self-xor and 32B stores of zeroed YMM registers. */
+        if ((m == M(VXORPS) || m == M(VXORPD) || m == M(VPXOR)) && is_vec_self_xor(in) && vreg(&in->op[0])) {
+            emit("xv[%d] = rc_v16_zero();\n", in->op[0].reg);
+            return 1;
+        }
+        switch (m) {
+        case M(VMOVAPS): case M(VMOVUPS): case M(VMOVAPD): case M(VMOVUPD):
+        case M(VMOVDQA): case M(VMOVDQU): case M(VMOVNTPS): case M(VMOVNTDQ): case M(VMOVNTPD):
+            if (in->op[0].type == OP_MEM && in->op[0].size == 32 && vreg(&in->op[1])) {
+                if (!address(off, in, &in->op[0], &ad, &stack)) return 0;
+                emit("%s(%s, rc_v16_zero(), rc_v16_zero());\n", vst32_fn(stack), ad.s);
+                return 1;
+            }
+            break;
+        default:
+            break;
+        }
+        return 0;
+    }
+    /* Phase 4b: split-lane 256-bit VEX (xv[k], xh[k]). */
+    switch (m) {
+    case M(VMOVAPS): case M(VMOVUPS): case M(VMOVAPD): case M(VMOVUPD):
+    case M(VMOVDQA): case M(VMOVDQU): case M(VLDDQU):
+    case M(VMOVNTPS): case M(VMOVNTDQ): case M(VMOVNTPD): case M(VMOVNTDQA):
+        if (vreg(&in->op[0]) && vreg(&in->op[1])) {
+            emit("{ const rc_v4u vl = xv[%d], vh = xh[%d]; xv[%d] = vl; xh[%d] = vh; }\n",
+                 in->op[1].reg, in->op[1].reg, in->op[0].reg, in->op[0].reg);
+            return 1;
+        }
+        if (vreg(&in->op[0]) && in->op[1].type == OP_MEM && in->op[1].size == 32) {
+            if (!address(off, in, &in->op[1], &ad, &stack)) return 0;
+            emit("{ rc_v4u vl, vh; %s(%s, &vl, &vh); xv[%d] = vl; xh[%d] = vh; }\n",
+                 vld32_op_fn(off, in, &in->op[1], stack), ad.s, in->op[0].reg, in->op[0].reg);
+            return 1;
+        }
+        if (in->op[0].type == OP_MEM && in->op[0].size == 32 && vreg(&in->op[1])) {
+            if (!address(off, in, &in->op[0], &ad, &stack)) return 0;
+            emit("%s(%s, xv[%d], xh[%d]);\n", vst32_fn(stack), ad.s, in->op[1].reg, in->op[1].reg);
+            return 1;
+        }
+        return 0;
+    case M(VINSERTF128): case M(VINSERTI128): {
+        if (in->count < 4 || in->op[3].type != OP_IMM || !vreg(&in->op[0]) || !vreg(&in->op[1])) return 0;
+        if (!v16read(off, in, &in->op[2], &b)) return 0;
+        if (in->op[3].disp & 1)
+            emit("{ const rc_v4u vl = xv[%d], vh = %s; xv[%d] = vl; xh[%d] = vh; }\n",
+                 in->op[1].reg, b.s, in->op[0].reg, in->op[0].reg);
+        else
+            emit("{ const rc_v4u vl = %s, vh = xh[%d]; xv[%d] = vl; xh[%d] = vh; }\n",
+                 b.s, in->op[1].reg, in->op[0].reg, in->op[0].reg);
+        return 1;
+    }
+    case M(VEXTRACTF128): case M(VEXTRACTI128): {
+        if (in->count < 3 || in->op[2].type != OP_IMM || !vreg(&in->op[1])) return 0;
+        const Str src = (in->op[2].disp & 1) ? str("xh[%d]", in->op[1].reg) : str("xv[%d]", in->op[1].reg);
+        if (!v16write(off, in, &in->op[0], src.s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(VBROADCASTF128): case M(VBROADCASTI128): {
+        if (!vreg(&in->op[0]) || in->op[1].type != OP_MEM || in->op[1].size != 16) return 0;
+        if (!address(off, in, &in->op[1], &ad, &stack)) return 0;
+        emit("{ const rc_v4u vl = %s(%s, 16); xv[%d] = vl; xh[%d] = vl; }\n",
+             vld_op_fn(off, in, &in->op[1], stack), ad.s, in->op[0].reg, in->op[0].reg);
+        return 1;
+    }
+    case M(VPERM2F128): case M(VPERM2I128): {
+        if (in->count < 4 || in->op[3].type != OP_IMM || !vreg(&in->op[0]) || !vreg(&in->op[1])) return 0;
+        const int imm = (int)in->op[3].disp;
+        const int s0 = imm & 0xf, s1 = (imm >> 4) & 0xf;
+        const char *e0 = (s0 & 8) ? "rc_v16_zero()" : (s0 & 2) ? ((s0 & 1) ? "bh" : "bl") : ((s0 & 1) ? "ah" : "al");
+        const char *e1 = (s1 & 8) ? "rc_v16_zero()" : (s1 & 2) ? ((s1 & 1) ? "bh" : "bl") : ((s1 & 1) ? "ah" : "al");
+        if (vreg(&in->op[2])) {
+            emit("{ const rc_v4u al = xv[%d], ah = xh[%d], bl = xv[%d], bh = xh[%d]; "
+                 "const rc_v4u rl = %s, rh = %s; xv[%d] = rl; xh[%d] = rh; }\n",
+                 in->op[1].reg, in->op[1].reg, in->op[2].reg, in->op[2].reg,
+                 e0, e1, in->op[0].reg, in->op[0].reg);
+            return 1;
+        }
+        if (in->op[2].type == OP_MEM && in->op[2].size == 32) {
+            if (!address(off, in, &in->op[2], &ad, &stack)) return 0;
+            emit("{ const rc_v4u al = xv[%d], ah = xh[%d]; rc_v4u bl, bh; %s(%s, &bl, &bh); "
+                 "const rc_v4u rl = %s, rh = %s; xv[%d] = rl; xh[%d] = rh; }\n",
+                 in->op[1].reg, in->op[1].reg, vld32_op_fn(off, in, &in->op[2], stack), ad.s,
+                 e0, e1, in->op[0].reg, in->op[0].reg);
+            return 1;
+        }
+        return 0;
+    }
+    case M(VXORPS): case M(VXORPD): case M(VPXOR):
+        if (is_vec_self_xor(in) && vreg(&in->op[0])) {
+            emit("xv[%d] = rc_v16_zero(); xh[%d] = rc_v16_zero();\n", in->op[0].reg, in->op[0].reg);
+            return 1;
+        }
+        /* fall through */
+    case M(VORPS): case M(VORPD): case M(VPOR):
+    case M(VANDPS): case M(VANDPD): case M(VPAND):
+    case M(VANDNPS): case M(VANDNPD): case M(VPANDN):
+    case M(VADDPS): case M(VADDPD): case M(VSUBPS): case M(VSUBPD):
+    case M(VMULPS): case M(VMULPD): case M(VDIVPS): case M(VDIVPD):
+    case M(VMAXPS): case M(VMAXPD): case M(VMINPS): case M(VMINPD): {
+        const VOps o = vops3(in);
+        if (!vreg(o.dst) || !vreg(o.s1)) return 0;
+        const char *fn = (m == M(VXORPS) || m == M(VXORPD) || m == M(VPXOR)) ? "rc_v16_xor"
+                       : (m == M(VORPS) || m == M(VORPD) || m == M(VPOR)) ? "rc_v16_or"
+                       : (m == M(VANDPS) || m == M(VANDPD) || m == M(VPAND)) ? "rc_v16_and"
+                       : (m == M(VANDNPS) || m == M(VANDNPD) || m == M(VPANDN)) ? "rc_v16_andn"
+                       : m == M(VADDPS) ? "rc_v16_addps" : m == M(VADDPD) ? "rc_v16_addpd"
+                       : m == M(VSUBPS) ? "rc_v16_subps" : m == M(VSUBPD) ? "rc_v16_subpd"
+                       : m == M(VMULPS) ? "rc_v16_mulps" : m == M(VMULPD) ? "rc_v16_mulpd"
+                       : m == M(VDIVPS) ? "rc_v16_divps" : m == M(VDIVPD) ? "rc_v16_divpd"
+                       : m == M(VMAXPS) ? "rc_v16_maxps" : m == M(VMAXPD) ? "rc_v16_maxpd"
+                       : m == M(VMINPS) ? "rc_v16_minps" : "rc_v16_minpd";
+        if (vreg(o.s2)) {
+            emit("{ const rc_v4u rl = %s(xv[%d], xv[%d]), rh = %s(xh[%d], xh[%d]); xv[%d] = rl; xh[%d] = rh; }\n",
+                 fn, o.s1->reg, o.s2->reg, fn, o.s1->reg, o.s2->reg, o.dst->reg, o.dst->reg);
+            return 1;
+        }
+        if (o.s2->type == OP_MEM && o.s2->size == 32) {
+            if (!address(off, in, o.s2, &ad, &stack)) return 0;
+            emit("{ const rc_v4u al = xv[%d], ah = xh[%d]; rc_v4u bl, bh; %s(%s, &bl, &bh); "
+                 "xv[%d] = %s(al, bl); xh[%d] = %s(ah, bh); }\n",
+                 o.s1->reg, o.s1->reg, vld32_op_fn(off, in, o.s2, stack), ad.s,
+                 o.dst->reg, fn, o.dst->reg, fn);
+            return 1;
+        }
+        return 0;
+    }
+    case M(VCVTDQ2PS): case M(VCVTTPS2DQ): {
+        if (!vreg(&in->op[0])) return 0;
+        const char *fn = m == M(VCVTDQ2PS) ? "rc_v16_cvtdq2ps" : "rc_v16_cvttps2dq";
+        if (vreg(&in->op[1])) {
+            emit("{ const rc_v4u rl = %s(xv[%d]), rh = %s(xh[%d]); xv[%d] = rl; xh[%d] = rh; }\n",
+                 fn, in->op[1].reg, fn, in->op[1].reg, in->op[0].reg, in->op[0].reg);
+            return 1;
+        }
+        if (in->op[1].type == OP_MEM && in->op[1].size == 32) {
+            if (!address(off, in, &in->op[1], &ad, &stack)) return 0;
+            emit("{ rc_v4u bl, bh; %s(%s, &bl, &bh); xv[%d] = %s(bl); xh[%d] = %s(bh); }\n",
+                 vld32_op_fn(off, in, &in->op[1], stack), ad.s, in->op[0].reg, fn, in->op[0].reg, fn);
+            return 1;
+        }
+        return 0;
+    }
+    case M(VBLENDPS): case M(VBLENDPD): case M(VSHUFPS): case M(VSHUFPD): {
+        const VOps o = vops3(in);
+        if (!o.imm || !vreg(o.dst) || !vreg(o.s1)) return 0;
+        const int imm = (int)o.imm->disp & 0xff;
+        const int imm_lo = (m == M(VBLENDPS)) ? (imm & 0xf)
+                         : (m == M(VBLENDPD) || m == M(VSHUFPD)) ? (imm & 0x3) : imm;
+        const int imm_hi = (m == M(VBLENDPS)) ? ((imm >> 4) & 0xf)
+                         : (m == M(VBLENDPD) || m == M(VSHUFPD)) ? ((imm >> 2) & 0x3) : imm;
+        const char *fn = m == M(VBLENDPS) ? "rc_v16_blendps" : m == M(VBLENDPD) ? "rc_v16_blendpd"
+                       : m == M(VSHUFPS) ? "rc_v16_shufps" : "rc_v16_shufpd";
+        if (vreg(o.s2)) {
+            emit("{ const rc_v4u rl = %s(xv[%d], xv[%d], %d), rh = %s(xh[%d], xh[%d], %d); xv[%d] = rl; xh[%d] = rh; }\n",
+                 fn, o.s1->reg, o.s2->reg, imm_lo, fn, o.s1->reg, o.s2->reg, imm_hi, o.dst->reg, o.dst->reg);
+            return 1;
+        }
+        if (o.s2->type == OP_MEM && o.s2->size == 32) {
+            if (!address(off, in, o.s2, &ad, &stack)) return 0;
+            emit("{ const rc_v4u al = xv[%d], ah = xh[%d]; rc_v4u bl, bh; %s(%s, &bl, &bh); "
+                 "xv[%d] = %s(al, bl, %d); xh[%d] = %s(ah, bh, %d); }\n",
+                 o.s1->reg, o.s1->reg, vld32_op_fn(off, in, o.s2, stack), ad.s,
+                 o.dst->reg, fn, imm_lo, o.dst->reg, fn, imm_hi);
+            return 1;
+        }
+        return 0;
+    }
+    default:
+        return 0;
+    }
+    (void)a;
+}
+
 static int translate_vector_v16(uint64_t off, const BbInsn *in) {
     const int m = in->mnemonic;
+    if (m == M(VZEROUPPER) || m == M(VZEROALL) ||
+        m == M(VINSERTF128) || m == M(VINSERTI128) ||
+        m == M(VEXTRACTF128) || m == M(VEXTRACTI128) ||
+        m == M(VBROADCASTF128) || m == M(VBROADCASTI128) ||
+        m == M(VPERM2F128) || m == M(VPERM2I128) ||
+        vwidth(in) > 16) {
+        return translate_vector_v16_256(off, in);
+    }
     Str a, b, mk, s;
     switch (m) {
     case M(VMOVAPS): case M(VMOVUPS): case M(VMOVAPD): case M(VMOVUPD): case M(VMOVDQA): case M(VMOVDQU):
@@ -1286,7 +1546,8 @@ static int translate_vector_v16(uint64_t off, const BbInsn *in) {
         if (!vreg(d)) return 0;
         if (in->count == 3) {
             if (!v16read(off, in, &in->op[1], &a) || !v16read(off, in, &in->op[2], &b)) return 0;
-            emit("xv[%d] = %s(%s, %s);\n", d->reg, bytes == 4 ? "rc_v16_movss_rr" : "rc_v16_movsd_rr", a.s, b.s);
+            emit("xv[%d] = %s(%s, %s);%s\n", d->reg, bytes == 4 ? "rc_v16_movss_rr" : "rc_v16_movsd_rr", a.s, b.s,
+                 use_xh ? str(" xh[%d] = rc_v16_zero();", d->reg).s : "");
             return 1;
         }
         const BbOp *src = &in->op[1];
@@ -1294,11 +1555,13 @@ static int translate_vector_v16(uint64_t off, const BbInsn *in) {
             Str ad;
             int stack;
             if (!address(off, in, src, &ad, &stack)) return 0;
-            emit("xv[%d] = %s(%s, %d);\n", d->reg, vld_op_fn(off, in, src, stack), ad.s, bytes);
+            emit("xv[%d] = %s(%s, %d);%s\n", d->reg, vld_op_fn(off, in, src, stack), ad.s, bytes,
+                 use_xh ? str(" xh[%d] = rc_v16_zero();", d->reg).s : "");
             return 1;
         }
         if (!vreg(src)) return 0;
-        emit("xv[%d] = %s(xv[%d], xv[%d]);\n", d->reg, bytes == 4 ? "rc_v16_movss_rr" : "rc_v16_movsd_rr", d->reg, src->reg);
+        emit("xv[%d] = %s(xv[%d], xv[%d]);%s\n", d->reg, bytes == 4 ? "rc_v16_movss_rr" : "rc_v16_movsd_rr", d->reg, src->reg,
+             use_xh ? str(" xh[%d] = rc_v16_zero();", d->reg).s : "");
         return 1;
     }
     case M(VADDPS): case M(VSUBPS): case M(VMULPS): case M(VDIVPS): case M(VMINPS): case M(VMAXPS):
@@ -1462,25 +1725,28 @@ static int translate_vector_v16(uint64_t off, const BbInsn *in) {
         const BbOp *d = &in->op[0], *src = &in->op[1];
         const int bytes = m == M(VMOVD) ? 4 : 8;
         if (vreg(d)) {
+            const Str zhi = use_xh ? str(" xh[%d] = rc_v16_zero();", d->reg) : str("");
             if (gpr(src)) {
                 Str g;
                 if (!read_op(off, in, src, bytes, &g)) return 0;
-                emit("xv[%d] = %s;\n", d->reg,
+                emit("xv[%d] = %s;%s\n", d->reg,
                      bytes == 4 ? str("(rc_v4u){(uint32_t)(%s), 0, 0, 0}", g.s).s
-                                : str("rc_v16_gpr(%s)", g.s).s);
+                                : str("rc_v16_gpr(%s)", g.s).s,
+                     zhi.s);
                 return 1;
             }
             if (src->type == OP_MEM) {
                 Str ad;
                 int stack;
                 if (!address(off, in, src, &ad, &stack)) return 0;
-                emit("xv[%d] = %s(%s, %d);\n", d->reg, vld_op_fn(off, in, src, stack), ad.s, bytes);
+                emit("xv[%d] = %s(%s, %d);%s\n", d->reg, vld_op_fn(off, in, src, stack), ad.s, bytes, zhi.s);
                 return 1;
             }
             if (vreg(src)) {
-                emit("xv[%d] = %s;\n", d->reg,
+                emit("xv[%d] = %s;%s\n", d->reg,
                      bytes == 4 ? str("(rc_v4u){xv[%d][0], 0, 0, 0}", src->reg).s
-                                : str("rc_v16_gpr(rc_v16_as_u64(xv[%d])[0])", src->reg).s);
+                                : str("rc_v16_gpr(rc_v16_as_u64(xv[%d])[0])", src->reg).s,
+                     zhi.s);
                 return 1;
             }
             return 0;
@@ -1553,8 +1819,9 @@ static int translate_vector_v16(uint64_t off, const BbInsn *in) {
         }
         if (!vreg(d) || last->type != OP_MEM || !v16read(off, in, in->count == 3 ? &in->op[1] : d, &a) ||
             !address(off, in, last, &ad, &stack)) return 0;
-        emit("{ rc_v2u64 rr = rc_v16_as_u64(%s); rr[%d] = %s(%s, 8); xv[%d] = rc_v16_from_u64(rr); }\n",
-             a.s, high, ld_op_fn(off, in, last, stack), ad.s, d->reg);
+        emit("{ rc_v2u64 rr = rc_v16_as_u64(%s); rr[%d] = %s(%s, 8); xv[%d] = rc_v16_from_u64(rr);%s }\n",
+             a.s, high, ld_op_fn(off, in, last, stack), ad.s, d->reg,
+             use_xh ? str(" xh[%d] = rc_v16_zero();", d->reg).s : "");
         return 1;
     }
     default:
@@ -3048,7 +3315,10 @@ static int by_offset(const void *a, const void *b) {
  *   ones. A RELOAD loads those, and the entry; the others keep their value in the BbCpu only,
  *   until an instruction overwrites them whole. */
 #define CS_GPR_MASK ((1u << RBX) | (1u << RBP) | (1u << R12) | (1u << R13) | (1u << R14) | (1u << R15) | (1u << RSP))
-enum { EV_USE, EV_WRITE, EV_KILL, EV_SPILL, EV_RELOAD, EV_RELOAD_IF, EV_RELOAD_COLD_CS, EV_RELOAD_NOCS, EV_GOTO, EV_DISPATCH };
+enum { EV_USE, EV_WRITE, EV_KILL, EV_SPILL, EV_SPILL_NOVEC, EV_SPILL_COLD_VEC,
+       EV_RELOAD, EV_RELOAD_IF, EV_RELOAD_COLD_CS, EV_RELOAD_NOCS,
+       EV_RELOAD_NOVEC, EV_RELOAD_NOVEC_NOCS, EV_RELOAD_COLD_VEC,
+       EV_GOTO, EV_DISPATCH };
 typedef struct { int kind; uint32_t mask; uint64_t target; } SyncEvent;
 static SyncEvent *events;
 static size_t event_count, event_capacity;
@@ -3070,10 +3340,19 @@ static void sync_copy(FILE *o, uint32_t mask, int load) {
         if (mask >> k & 1) fprintf(o, load ? " r[%d] = c->r[%d];" : " c->r[%d] = r[%d];", k, k);
     for (int k = 0; k < 16; ++k)
         if (mask >> (16 + k) & 1) {
-            if (use_v16)
-                fprintf(o, load ? " xv[%d] = rc_v16_unpack(&c->v[%d]);" : " rc_v16_pack_zero(&c->v[%d], xv[%d]);", k, k);
-            else
+            if (use_v16) {
+                if (use_xh) {
+                    if (load)
+                        fprintf(o, " xv[%d] = rc_v16_unpack(&c->v[%d]); xh[%d] = rc_v16_unpack_hi(&c->v[%d]);", k, k, k, k);
+                    else
+                        fprintf(o, " rc_v16_pack_lohi(&c->v[%d], xv[%d], xh[%d]);", k, k, k);
+                } else {
+                    fprintf(o, load ? " xv[%d] = rc_v16_unpack(&c->v[%d]);"
+                                    : " rc_v16_pack_zero(&c->v[%d], xv[%d]);", k, k);
+                }
+            } else {
                 fprintf(o, load ? " xmm[%d] = c->v[%d];" : " c->v[%d] = xmm[%d];", k, k);
+            }
         }
 }
 
@@ -3136,10 +3415,15 @@ static void sync_scan(const char *s, size_t n, int kill, int self_xor, FILE *o, 
                 continue;
             }
             const int kind = s[i + 1] == 'S' ? EV_SPILL
+                           : s[i + 1] == 's' ? EV_SPILL_NOVEC
+                           : s[i + 1] == 'v' ? EV_SPILL_COLD_VEC
                            : s[i + 1] == 'R' ? EV_RELOAD
                            : s[i + 1] == 'r' ? EV_RELOAD_IF
                            : s[i + 1] == 'c' ? EV_RELOAD_COLD_CS
                            : s[i + 1] == 'K' ? EV_RELOAD_NOCS
+                           : s[i + 1] == 'N' ? EV_RELOAD_NOVEC
+                           : s[i + 1] == 'M' ? EV_RELOAD_NOVEC_NOCS
+                           : s[i + 1] == 'V' ? EV_RELOAD_COLD_VEC
                            : -1;
             if (kind < 0) {
                 fprintf(stderr, "bbrecomp: unknown sync marker @%c\n", s[i + 1]);
@@ -3148,7 +3432,8 @@ static void sync_scan(const char *s, size_t n, int kill, int self_xor, FILE *o, 
             kill_saw_nonflag_at = 1;
             if (o) {
                 fwrite(s + run, 1, i - run, o);
-                sync_copy(o, marker_masks[marker_next++], kind != EV_SPILL);
+                const int is_load = (kind != EV_SPILL && kind != EV_SPILL_NOVEC && kind != EV_SPILL_COLD_VEC);
+                sync_copy(o, marker_masks[marker_next++], is_load);
             } else {
                 event(kind, 0, 0);
             }
@@ -3163,7 +3448,8 @@ static void sync_scan(const char *s, size_t n, int kill, int self_xor, FILE *o, 
         size_t j = i;
         while (j < n && ident_char(s[j])) ++j;
         const size_t len = j - i;
-        const int vec = (len == 3 && !memcmp(s + i, "xmm", 3)) || (len == 2 && !memcmp(s + i, "xv", 2));
+        const int vec = (len == 3 && !memcmp(s + i, "xmm", 3)) ||
+                        (len == 2 && (!memcmp(s + i, "xv", 2) || !memcmp(s + i, "xh", 2)));
         if (o) {
         } else if (len == 2 && !memcmp(s + i, "if", 2)) {
             kill_bad_ctrl = 1;
@@ -3523,6 +3809,8 @@ static int has_any_mem_or_effect(const char *s, size_t len) {
         "rc_vst(", "rc_vst_plain(", "rc_vst_st(",
         "rc_v16_ld(", "rc_v16_ld_plain(", "rc_v16_ld_ro(", "rc_v16_ld_ro_const(", "rc_v16_ld_live(",
         "rc_v16_st(", "rc_v16_st_plain(", "rc_v16_st_st(",
+        "rc_v32_ld_into(", "rc_v32_ld_plain_into(", "rc_v32_ld_ro_into(", "rc_v32_ld_ro_const_into(",
+        "rc_v32_st(", "rc_v32_st_plain(", "rc_v32_st_st(",
         "rc_cas(", "rc_tsc(", "bb_fence", "rc_fence", "__atomic", "__sync",
         "api->", "fn(c)", "c->", "goto ", "if (", "switch",
         "volatile", "__asm", "rc_wcslen", "rc_wmemcmp", "rc_wcscmp", "rc_wcschr", "rc_wcsrchr"
@@ -3544,6 +3832,8 @@ static int has_shared_mem_or_effect(const char *s, size_t len) {
         "rc_vst(", "rc_vst_plain(", "rc_vst_st(",
         "rc_v16_ld(", "rc_v16_ld_plain(", "rc_v16_ld_live(",
         "rc_v16_st(", "rc_v16_st_plain(", "rc_v16_st_st(",
+        "rc_v32_ld_into(", "rc_v32_ld_plain_into(",
+        "rc_v32_st(", "rc_v32_st_plain(", "rc_v32_st_st(",
         "rc_cas(", "rc_tsc(", "bb_fence", "rc_fence", "__atomic", "__sync",
         "api->", "fn(c)", "c->", "goto ", "if (", "switch",
         "volatile", "__asm", "rc_wcslen", "rc_wmemcmp", "rc_wcscmp", "rc_wcschr", "rc_wcsrchr"
@@ -3567,7 +3857,7 @@ static int line_establishes_full_barrier(const char *s, size_t len) {
     for (size_t k = 0; k < sizeof(forbid) / sizeof(forbid[0]); ++k)
         if (find_word(s, len, forbid[k])) return 0;
     static const char *const barriers[] = {
-        "rc_st(", "rc_sts(", "rc_v16_st(", "rc_vst(", "rc_cas(",
+        "rc_st(", "rc_sts(", "rc_v16_st(", "rc_vst(", "rc_v32_st(", "rc_cas(",
         "__atomic_exchange_n(", "__atomic_thread_fence(__ATOMIC_SEQ_CST)",
         "__atomic_thread_fence(__ATOMIC_ACQ_REL)", "bb_fence_full(", "bb_fence_store("
     };
@@ -3602,7 +3892,8 @@ static int line_establishes_full_barrier(const char *s, size_t len) {
         "rc_ld(", "rc_lds(", "rc_ld_plain(",
         "rc_vld(", "rc_vld_plain(", "rc_vld_live(",
         "rc_v16_ld(", "rc_v16_ld_plain(", "rc_v16_ld_live(",
-        "rc_st_plain(", "rc_vst_plain(", "rc_v16_st_plain("
+        "rc_v32_ld_into(", "rc_v32_ld_plain_into(",
+        "rc_st_plain(", "rc_vst_plain(", "rc_v16_st_plain(", "rc_v32_st_plain("
     };
     for (size_t k = 0; k < sizeof(after_bad) / sizeof(after_bad[0]); ++k)
         if (find_word(last_end, tail_len, after_bad[k])) return 0;
@@ -3638,11 +3929,12 @@ static int is_single_ordered_vld16(const char *s, size_t len, size_t *out_off, i
     int is_v16 = 0;
     const char *p = find_word(s, len, fn);
     if (!p) { fn = "rc_v16_ld("; is_v16 = 1; p = find_word(s, len, fn); }
+    if (!p) { fn = "rc_v32_ld_into("; is_v16 = 2; p = find_word(s, len, fn); }
     if (!p) return 0;
     const size_t flen = strlen(fn);
     const size_t off = (size_t)(p - s);
     if (find_word(p + flen, len - off - flen, fn)) return 0;
-    if (!is_vop_16_or_32(p, len - off, fn, 0)) return 0;
+    if (is_v16 != 2 && !is_vop_16_or_32(p, len - off, fn, 0)) return 0;
     static const char *const other[] = {
         "rc_ld(", "rc_lds(", "rc_ld_plain(",
         "rc_st(", "rc_sts(", "rc_st_plain(",
@@ -3650,12 +3942,16 @@ static int is_single_ordered_vld16(const char *s, size_t len, size_t *out_off, i
         "rc_vst(", "rc_vst_plain(", "rc_vst_st(",
         "rc_v16_ld_plain(", "rc_v16_ld_live(",
         "rc_v16_st(", "rc_v16_st_plain(", "rc_v16_st_st(",
+        "rc_v32_ld_plain_into(",
+        "rc_v32_st(", "rc_v32_st_plain(", "rc_v32_st_st(",
         "rc_cas(", "rc_tsc(", "bb_fence", "rc_fence", "__atomic", "__sync",
         "api->", "fn(c)", "c->", "goto ", "if (", "switch", "volatile", "__asm",
         "rc_wcslen", "rc_wmemcmp", "rc_wcscmp", "rc_wcschr", "rc_wcsrchr"
     };
     for (size_t k = 0; k < sizeof(other) / sizeof(other[0]); ++k)
         if (find_word(s, len, other[k])) return 0;
+    if (is_v16 == 0 && find_word(s, len, "rc_v16_ld(")) return 0;
+    if (is_v16 != 2 && find_word(s, len, "rc_v32_ld_into(")) return 0;
     *out_off = off;
     if (out_is_v16) *out_is_v16 = is_v16;
     return 1;
@@ -3666,11 +3962,12 @@ static int is_single_ordered_vst16(const char *s, size_t len, size_t *out_off, i
     int is_v16 = 0;
     const char *p = find_word(s, len, fn);
     if (!p) { fn = "rc_v16_st("; is_v16 = 1; p = find_word(s, len, fn); }
+    if (!p) { fn = "rc_v32_st("; is_v16 = 2; p = find_word(s, len, fn); }
     if (!p) return 0;
     const size_t flen = strlen(fn);
     const size_t off = (size_t)(p - s);
     if (find_word(p + flen, len - off - flen, fn)) return 0;
-    if (!is_vop_16_or_32(p, len - off, fn, 1)) return 0;
+    if (is_v16 != 2 && !is_vop_16_or_32(p, len - off, fn, 1)) return 0;
     static const char *const other[] = {
         "rc_ld(", "rc_lds(", "rc_ld_plain(",
         "rc_st(", "rc_sts(", "rc_st_plain(",
@@ -3678,12 +3975,16 @@ static int is_single_ordered_vst16(const char *s, size_t len, size_t *out_off, i
         "rc_vst_plain(", "rc_vst_st(",
         "rc_v16_ld(", "rc_v16_ld_plain(", "rc_v16_ld_live(",
         "rc_v16_st_plain(", "rc_v16_st_st(",
+        "rc_v32_ld_into(", "rc_v32_ld_plain_into(",
+        "rc_v32_st_plain(", "rc_v32_st_st(",
         "rc_cas(", "rc_tsc(", "bb_fence", "rc_fence", "__atomic", "__sync",
         "api->", "fn(c)", "c->", "goto ", "if (", "switch", "volatile", "__asm",
         "rc_wcslen", "rc_wmemcmp", "rc_wcscmp", "rc_wcschr", "rc_wcsrchr"
     };
     for (size_t k = 0; k < sizeof(other) / sizeof(other[0]); ++k)
         if (find_word(s, len, other[k])) return 0;
+    if (is_v16 == 0 && find_word(s, len, "rc_v16_st(")) return 0;
+    if (is_v16 != 2 && find_word(s, len, "rc_v32_st(")) return 0;
     *out_off = off;
     if (out_is_v16) *out_is_v16 = is_v16;
     return 1;
@@ -3749,6 +4050,12 @@ static int bbrecomp_has_cs_verified(uint64_t target) {
     if (!cs_verified || !recompiled) return 0;
     const uint64_t *found = bsearch(&target, recompiled, function_count, sizeof(*recompiled), by_offset);
     return found ? cs_verified[(size_t)(found - recompiled)] : 0;
+}
+
+static int bbrecomp_has_no_vec_verified(uint64_t target) {
+    if (!no_vec_verified || !recompiled) return 0;
+    const uint64_t *found = bsearch(&target, recompiled, function_count, sizeof(*recompiled), by_offset);
+    return found ? no_vec_verified[(size_t)(found - recompiled)] : 0;
 }
 
 static uint8_t bbrecomp_callee_noescape(uint64_t target, void *ctx) {
@@ -4051,14 +4358,276 @@ static int is_vec_256_or_nonvex_insn(const BbInsn *in) {
     return 0;
 }
 
-static int has_vec_256_or_nonvex(const Insn *list, size_t count,
-                                 const ActivePatch *patches, size_t patch_count) {
-    for (size_t i = 0; i < count; ++i)
-        if (is_vec_256_or_nonvex_insn(&list[i].in)) return 1;
+static int is_vec_zero_store_256(const BbInsn *in) {
+    if (!in->vex) return 0;
+    const int m = in->mnemonic;
+    switch (m) {
+    case M(VMOVAPS): case M(VMOVUPS): case M(VMOVAPD): case M(VMOVUPD):
+    case M(VMOVDQA): case M(VMOVDQU): case M(VMOVNTPS): case M(VMOVNTDQ): case M(VMOVNTPD):
+        return in->count >= 2 && in->op[0].type == OP_MEM && in->op[0].size == 32 &&
+               !in->op[0].segment && in->op[1].type == OP_REG && in->op[1].kind == RK_VEC &&
+               in->op[1].reg < 16;
+    default:
+        return 0;
+    }
+}
+
+static int is_vec_256_supported_xh(const BbInsn *in) {
+    if (!in->vex) return 0;
+    const int m = in->mnemonic;
+    for (int k = 0; k < 5 && k < in->count; ++k) {
+        if ((in->op[k].type == OP_REG && in->op[k].kind == RK_VEC && in->op[k].size > 32) ||
+            (in->op[k].type == OP_MEM && (in->op[k].size > 32 || in->op[k].segment)))
+            return 0;
+    }
+    switch (m) {
+    case M(VZEROUPPER): case M(VZEROALL):
+        return 1;
+    case M(VMOVAPS): case M(VMOVUPS): case M(VMOVAPD): case M(VMOVUPD):
+    case M(VMOVDQA): case M(VMOVDQU): case M(VLDDQU):
+    case M(VMOVNTPS): case M(VMOVNTDQ): case M(VMOVNTPD): case M(VMOVNTDQA):
+        if (in->count < 2) return 0;
+        if (in->op[0].type == OP_REG && in->op[0].kind == RK_VEC && in->op[0].reg < 16 &&
+            ((in->op[1].type == OP_REG && in->op[1].kind == RK_VEC && in->op[1].reg < 16) ||
+             (in->op[1].type == OP_MEM && in->op[1].size == 32)))
+            return 1;
+        if (in->op[0].type == OP_MEM && in->op[0].size == 32 &&
+            in->op[1].type == OP_REG && in->op[1].kind == RK_VEC && in->op[1].reg < 16)
+            return 1;
+        return 0;
+    case M(VINSERTF128): case M(VINSERTI128):
+        return in->count >= 4 && in->op[3].type == OP_IMM &&
+               in->op[0].type == OP_REG && in->op[0].kind == RK_VEC && in->op[0].reg < 16 &&
+               in->op[1].type == OP_REG && in->op[1].kind == RK_VEC && in->op[1].reg < 16 &&
+               ((in->op[2].type == OP_REG && in->op[2].kind == RK_VEC && in->op[2].reg < 16) ||
+                (in->op[2].type == OP_MEM && in->op[2].size == 16));
+    case M(VEXTRACTF128): case M(VEXTRACTI128):
+        return in->count >= 3 && in->op[2].type == OP_IMM &&
+               in->op[1].type == OP_REG && in->op[1].kind == RK_VEC && in->op[1].reg < 16 &&
+               ((in->op[0].type == OP_REG && in->op[0].kind == RK_VEC && in->op[0].reg < 16) ||
+                (in->op[0].type == OP_MEM && in->op[0].size == 16));
+    case M(VBROADCASTF128): case M(VBROADCASTI128):
+        return in->count >= 2 &&
+               in->op[0].type == OP_REG && in->op[0].kind == RK_VEC && in->op[0].reg < 16 &&
+               in->op[1].type == OP_MEM && in->op[1].size == 16;
+    case M(VPERM2F128): case M(VPERM2I128):
+        return in->count >= 4 && in->op[3].type == OP_IMM &&
+               in->op[0].type == OP_REG && in->op[0].kind == RK_VEC && in->op[0].reg < 16 &&
+               in->op[1].type == OP_REG && in->op[1].kind == RK_VEC && in->op[1].reg < 16 &&
+               ((in->op[2].type == OP_REG && in->op[2].kind == RK_VEC && in->op[2].reg < 16) ||
+                (in->op[2].type == OP_MEM && in->op[2].size == 32));
+    case M(VXORPS): case M(VXORPD): case M(VPXOR):
+    case M(VORPS): case M(VORPD): case M(VPOR):
+    case M(VANDPS): case M(VANDPD): case M(VPAND):
+    case M(VANDNPS): case M(VANDNPD): case M(VPANDN):
+    case M(VADDPS): case M(VADDPD): case M(VSUBPS): case M(VSUBPD):
+    case M(VMULPS): case M(VMULPD): case M(VDIVPS): case M(VDIVPD):
+    case M(VMAXPS): case M(VMAXPD): case M(VMINPS): case M(VMINPD): {
+        const VOps o = vops3(in);
+        return o.dst && o.s1 && o.s2 &&
+               o.dst->type == OP_REG && o.dst->kind == RK_VEC && o.dst->reg < 16 &&
+               o.s1->type == OP_REG && o.s1->kind == RK_VEC && o.s1->reg < 16 &&
+               ((o.s2->type == OP_REG && o.s2->kind == RK_VEC && o.s2->reg < 16) ||
+                (o.s2->type == OP_MEM && o.s2->size == 32));
+    }
+    case M(VCVTDQ2PS): case M(VCVTTPS2DQ):
+        return in->count >= 2 &&
+               in->op[0].type == OP_REG && in->op[0].kind == RK_VEC && in->op[0].reg < 16 &&
+               ((in->op[1].type == OP_REG && in->op[1].kind == RK_VEC && in->op[1].reg < 16) ||
+                (in->op[1].type == OP_MEM && in->op[1].size == 32));
+    case M(VBLENDPS): case M(VBLENDPD): case M(VSHUFPS): case M(VSHUFPD): {
+        const VOps o = vops3(in);
+        return o.imm && o.dst && o.s1 && o.s2 &&
+               o.dst->type == OP_REG && o.dst->kind == RK_VEC && o.dst->reg < 16 &&
+               o.s1->type == OP_REG && o.s1->kind == RK_VEC && o.s1->reg < 16 &&
+               ((o.s2->type == OP_REG && o.s2->kind == RK_VEC && o.s2->reg < 16) ||
+                (o.s2->type == OP_MEM && o.s2->size == 32));
+    }
+    default:
+        return 0;
+    }
+}
+
+/* Greatest fixed-point check for Phase 4a (Zero-Idiom YMM): returns 1 iff every 256-bit op in
+ * list[] is either a self-xor zero idiom, a 32B store of a provably-zero YMM register, or
+ * vzeroupper/vzeroall (with zero 256-bit ops inside patches). */
+static int vec_zero_ymm_safe(const Insn *list, size_t count, Range f,
+                             const ActivePatch *patches, size_t patch_count) {
+    if (computed_jump || table_target_count > 0 || !count) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        const BbInsn *in = &list[i].in;
+        if (in->mnemonic == M(JMP) && in->count >= 1 && in->op[0].type != OP_IMM) return 0;
+    }
     for (size_t p = 0; p < patch_count; ++p)
         for (size_t k = 0; k < patches[p].count; ++k)
-            if (is_vec_256_or_nonvex_insn(&patches[p].insns[k].in)) return 1;
+            if (is_vec_256_or_nonvex_insn(&patches[p].insns[k].in)) return 0;
+    uint16_t *zero_in = malloc(count * sizeof(*zero_in));
+    uint8_t *visited = calloc(count, 1);
+    if (!zero_in || !visited) { free(zero_in); free(visited); return 0; }
+    memset(zero_in, 0xff, count * sizeof(*zero_in));
+    zero_in[0] = 0;
+    visited[0] = 1;
+    int converged = 0;
+    for (int iter = 0; iter < 64; ++iter) {
+        int changed = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (!visited[i]) continue;
+            uint16_t out = zero_in[i];
+            const BbInsn *in = &list[i].in;
+            const int m = in->mnemonic;
+            int has_p = 0;
+            for (size_t p = 0; p < patch_count; ++p)
+                if (patches[p].start_idx == i) { has_p = 1; break; }
+            if (has_p || (m == M(CALL) && !no_return(list[i].off, in)) ||
+                m == M(INVALID) || m == M(SYSCALL) || m == M(INT) || m == M(INT3) ||
+                m == M(FXRSTOR) || m == M(FXRSTOR64) ||
+                m == M(XRSTOR) || m == M(XRSTOR64) || m == M(XRSTORS) || m == M(XRSTORS64) ||
+                m == M(XSAVE) || m == M(XSAVE64) || m == M(XSAVEC) || m == M(XSAVEC64) ||
+                m == M(XSAVEOPT) || m == M(XSAVEOPT64) || m == M(XSAVES) || m == M(XSAVES64) ||
+                m == M(MASKMOVDQU)) {
+                out = 0;
+            } else if (m == M(VZEROALL)) {
+                out = 0xffffu;
+            } else if ((m == M(VXORPS) || m == M(VXORPD) || m == M(VPXOR)) && is_vec_self_xor(in) &&
+                       in->op[0].type == OP_REG && in->op[0].kind == RK_VEC && in->op[0].reg < 16) {
+                out |= (uint16_t)(1u << in->op[0].reg);
+            } else if (m == M(VZEROUPPER)) {
+                /* upper halves already zeroed in Phase 4a; low halves unchanged */
+            } else if (in->count >= 1 && in->op[0].type == OP_REG && in->op[0].kind == RK_VEC &&
+                       in->op[0].reg < 16) {
+                out &= (uint16_t)~(1u << in->op[0].reg);
+            }
+            /* Propagate to fall-through and direct branch targets. */
+            const int ft = falls_to(list, count, i, f);
+            if (ft == 0 && i + 1 < count) {
+                const uint16_t mval = visited[i + 1] ? (uint16_t)(zero_in[i + 1] & out) : out;
+                if (!visited[i + 1] || mval != zero_in[i + 1]) {
+                    visited[i + 1] = 1;
+                    zero_in[i + 1] = mval;
+                    changed = 1;
+                }
+            } else if (ft == 1) {
+                const uint64_t nxt = list[i].off + in->length;
+                const Insn *found = bsearch(&nxt, list, count, sizeof(*list), by_offset);
+                if (found) {
+                    const size_t ni = (size_t)(found - list);
+                    const uint16_t mval = visited[ni] ? (uint16_t)(zero_in[ni] & out) : out;
+                    if (!visited[ni] || mval != zero_in[ni]) { visited[ni] = 1; zero_in[ni] = mval; changed = 1; }
+                }
+            }
+            const int cc = cc_of(m);
+            if (((cc >= 0 && cc < 16) || m == M(JMP) || m == M(JRCXZ) || m == M(JECXZ) ||
+                 m == M(LOOP) || m == M(LOOPE) || m == M(LOOPNE)) &&
+                in->count >= 1 && in->op[0].type == OP_IMM) {
+                const uint64_t tgt = list[i].off + (uint64_t)in->op[0].disp;
+                if (tgt >= f.start && tgt < f.end) {
+                    const Insn *found = bsearch(&tgt, list, count, sizeof(*list), by_offset);
+                    if (found) {
+                        const size_t ti = (size_t)(found - list);
+                        const uint16_t mval = visited[ti] ? (uint16_t)(zero_in[ti] & out) : out;
+                        if (!visited[ti] || mval != zero_in[ti]) { visited[ti] = 1; zero_in[ti] = mval; changed = 1; }
+                    }
+                }
+            }
+        }
+        if (!changed) { converged = 1; break; }
+    }
+    int ok = converged;
+    for (size_t i = 0; i < count && ok; ++i) {
+        const BbInsn *in = &list[i].in;
+        if (!is_vec_256_or_nonvex_insn(in)) continue;
+        const int m = in->mnemonic;
+        if (m == M(VZEROUPPER) || m == M(VZEROALL)) continue;
+        if ((m == M(VXORPS) || m == M(VXORPD) || m == M(VPXOR)) && is_vec_self_xor(in) &&
+            in->op[0].type == OP_REG && in->op[0].kind == RK_VEC && in->op[0].reg < 16)
+            continue;
+        if (is_vec_zero_store_256(in) && visited[i] && (zero_in[i] & (1u << in->op[1].reg)))
+            continue;
+        ok = 0;
+    }
+    free(zero_in);
+    free(visited);
+    return ok;
+}
+
+/* Returns: 0 = BbVec, 1 = pure 128-bit v16, 2 = Phase 4a zero-idiom YMM v16, 3 = Phase 4b split-lane xh v16. */
+static int classify_vec_mode(const Insn *list, size_t count, Range f,
+                             const ActivePatch *patches, size_t patch_count) {
+    int any_256 = 0;
+    int any_nonvex = 0;
+    int all_xh_ok = 1;
+    for (size_t i = 0; i < count; ++i) {
+        const BbInsn *in = &list[i].in;
+        if (!is_vec_256_or_nonvex_insn(in)) continue;
+        if (!in->vex || in->mnemonic == M(VMASKMOVDQU)) { any_nonvex = 1; break; }
+        any_256 = 1;
+        if (!is_vec_256_supported_xh(in)) all_xh_ok = 0;
+    }
+    for (size_t p = 0; p < patch_count && !any_nonvex; ++p) {
+        for (size_t k = 0; k < patches[p].count; ++k) {
+            const BbInsn *in = &patches[p].insns[k].in;
+            if (!is_vec_256_or_nonvex_insn(in)) continue;
+            if (!in->vex || in->mnemonic == M(VMASKMOVDQU)) { any_nonvex = 1; break; }
+            any_256 = 1;
+            if (!is_vec_256_supported_xh(in)) all_xh_ok = 0;
+        }
+    }
+    if (any_nonvex) return 0;
+    if (!any_256) return 1;
+    if (vec_zero_ymm_safe(list, count, f, patches, patch_count)) return 2;
+    if (all_xh_ok) return 3;
     return 0;
+}
+
+static int is_noret_target_block(const Insn *list, size_t count, size_t idx, Range f) {
+    if (idx >= count) return 0;
+    const BbInsn *in = &list[idx].in;
+    if (in->mnemonic == M(CALL) && no_return(list[idx].off, in)) return 1;
+    if (in->mnemonic == M(JMP) && in->count >= 1 && in->op[0].type == OP_IMM) {
+        const uint64_t tgt = list[idx].off + (uint64_t)in->op[0].disp;
+        if (tgt >= f.start && tgt < f.end) {
+            const Insn *found = bsearch(&tgt, list, count, sizeof(*list), by_offset);
+            if (found && found != &list[idx]) {
+                const size_t t2 = (size_t)(found - list);
+                return list[t2].in.mnemonic == M(CALL) && no_return(list[t2].off, &list[t2].in);
+            }
+        }
+    }
+    return 0;
+}
+
+static int is_vec_insn_for_novec(const BbInsn *in) {
+    const int m = in->mnemonic;
+    for (int k = 0; k < 5 && k < in->count; ++k)
+        if (in->op[k].type == OP_REG && in->op[k].kind == RK_VEC) return 1;
+    switch (m) {
+    case M(BLENDVPS): case M(BLENDVPD): case M(PBLENDVB):
+    case M(MASKMOVDQU): case M(VMASKMOVDQU):
+    case M(VZEROUPPER): case M(VZEROALL):
+    case M(LDMXCSR): case M(STMXCSR): case M(VLDMXCSR): case M(VSTMXCSR):
+    case M(FXSAVE): case M(FXRSTOR): case M(XSAVE): case M(XRSTOR):
+    case M(XSAVEOPT): case M(XSAVEC): case M(XGETBV): case M(XSETBV):
+    case M(RDRAND): case M(RDSEED):
+    case M(SYSCALL): case M(INT): case M(INT3): case M(INVALID):
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int is_nonvec_direct_import(DirectImportKind di) {
+    switch (di) {
+    case DI_LDIV: case DI_TSC:
+    case DI_WCSLEN: case DI_WMEMCMP: case DI_WCSCMP: case DI_WCSCHR: case DI_WCSRCHR:
+    case DI_I0_U8: case DI_I0_U64:
+    case DI_I1_I32: case DI_I1_U64:
+    case DI_I2_I32: case DI_I2_U64:
+    case DI_I3_I32: case DI_I3_U64:
+    case DI_GNM_POP: case DI_GNM_PS: case DI_GNM_VS:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static void generate(Function fn, uint64_t *stats) {
@@ -4147,17 +4716,32 @@ static void generate(Function fn, uint64_t *stats) {
             for (size_t i = 0; i < count; ++i)
                 if (no_return(list[i].off, &list[i].in)) noret_calls[i] = 1;
         }
-        func_tso_stack = analyze_stack_frame_ip(list, count, targets, target_count, tsp,
-                                                active_patch_count, computed_jump, f.start, f.end,
-                                                noret_calls, 0, bbrecomp_callee_noescape, NULL,
-                                                table_targets, table_target_count, all_jt_bounds_verified);
+        func_tso_stack = analyze_stack_frame_ip_guard(list, count, targets, target_count, tsp,
+                                                      active_patch_count, computed_jump, f.start, f.end,
+                                                      noret_calls, 0, bbrecomp_callee_noescape, NULL,
+                                                      table_targets, table_target_count, all_jt_bounds_verified,
+                                                      has_stack_chk_guard_got ? stack_chk_guard_got : 0);
+        if (!tso_spill_band_enabled) {
+            func_tso_stack.has_priv_spill_band = 0;
+            func_tso_stack.has_canary_slot = 0;
+        }
     } else {
         func_tso_stack = (TsoStackInfo){0};
     }
-    use_v16 = v16_enabled && !trace_points && !has_vec_256_or_nonvex(list, count, active_patches, active_patch_count);
+    const int vec_mode = (v16_enabled && !trace_points)
+                             ? classify_vec_mode(list, count, f, active_patches, active_patch_count)
+                             : 0;
+    use_v16 = (vec_mode != 0);
+    use_xh = (vec_mode == 3);
     if (!snippet_mode) {
         if (func_ordered) ++ordered_funcs; else ++relaxed_funcs;
-        if (use_v16) ++v16_funcs; else ++bbvec_funcs;
+        if (use_v16) {
+            ++v16_funcs;
+            if (vec_mode == 2) ++v16_zero_ymm_funcs;
+            else if (vec_mode == 3) ++v16_xh_funcs;
+        } else {
+            ++bbvec_funcs;
+        }
     }
     /* Vector registers in locals: the ones the instructions name (non-VEX blendv reads xmm0). */
     vused = 0;
@@ -4234,10 +4818,15 @@ static void generate(Function fn, uint64_t *stats) {
             memset(has_patch, 0, count ? count : 1);
             fseek(out, body, SEEK_SET);
             if (!snippet_mode && tso_stack) {
-                func_tso_stack = analyze_stack_frame_ip(list, count, targets, target_count, tsp,
-                                                        active_patch_count, computed_jump, f.start, f.end,
-                                                        noret_calls, 1, bbrecomp_callee_noescape, NULL,
-                                                        table_targets, table_target_count, all_jt_bounds_verified);
+                func_tso_stack = analyze_stack_frame_ip_guard(list, count, targets, target_count, tsp,
+                                                              active_patch_count, computed_jump, f.start, f.end,
+                                                              noret_calls, 1, bbrecomp_callee_noescape, NULL,
+                                                              table_targets, table_target_count, all_jt_bounds_verified,
+                                                              has_stack_chk_guard_got ? stack_chk_guard_got : 0);
+                if (!tso_spill_band_enabled) {
+                    func_tso_stack.has_priv_spill_band = 0;
+                    func_tso_stack.has_canary_slot = 0;
+                }
             } else {
                 func_tso_stack = (TsoStackInfo){0};
             }
@@ -4381,6 +4970,8 @@ static void generate(Function fn, uint64_t *stats) {
         if (func_tso_stack.stack_private) ++stack_private_funcs;
         if (func_tso_stack.fp_valid) ++fp_valid_funcs;
         if (func_tso_stack.callee_save_private && !func_tso_stack.stack_private) ++callee_save_funcs;
+        if (func_tso_stack.has_priv_spill_band) ++spill_band_funcs;
+        if (func_tso_stack.has_canary_slot) ++canary_slot_funcs;
     }
     free(noret_calls);
     /* The events of each instruction, from evs[i]. */
@@ -4506,12 +5097,13 @@ static void generate(Function fn, uint64_t *stats) {
             if (falls_to(list, count, i, f) != 0) have_full_vst_barrier = 0;
         }
     }
-    /* Short early-exit RET block cloning: clone straight-line 1..8 instruction RET blocks shared
-     * by >= 2 incoming edges into out-of-line L_clone_<id>: blocks before L_dispatch so early
-     * exits do not inherit dirty vector registers from the main body and force dead entry loads. */
+    /* Short early-exit RET block cloning: clone straight-line 1..16 instruction RET blocks shared
+     * by >= 2 incoming edges (allowing at most 1 conditional goto to a verified no_return block)
+     * into out-of-line L_clone_<id>: blocks before L_dispatch so early exits do not inherit dirty
+     * vector registers from the main body and force dead entry loads. */
     typedef struct { size_t start, len, node_base; } CloneBlock;
     typedef struct { size_t insn_idx; uint64_t orig_target; int clone_id; } CloneSite;
-    enum { MAX_RET_CLONE_LEN = 8, MAX_RET_CLONES = 16 };
+    enum { MAX_RET_CLONE_LEN = 16, MAX_RET_CLONES = 16 };
     CloneBlock clones[MAX_RET_CLONES];
     CloneSite clone_sites[MAX_RET_CLONES];
     size_t clone_count = 0, clone_site_count = 0, clone_nodes_total = 0;
@@ -4528,18 +5120,41 @@ static void generate(Function fn, uint64_t *stats) {
                 if (events[e].kind != EV_GOTO) continue;
                 const size_t t = (size_t)events[e].target;
                 if (t >= count || in_edges[t] < 2) continue;
-                /* Check if t begins a straight-line 1..MAX_RET_CLONE_LEN block ending in RET. */
+                /* Check if t begins a straight-line 1..MAX_RET_CLONE_LEN block ending in RET,
+                 * optionally with at most 1 conditional branch to a verified no_return block. */
                 size_t rlen = 0;
+                int cond_noret_count = 0;
                 for (size_t k = 0; k < MAX_RET_CLONE_LEN && t + k < count; ++k) {
                     const size_t idx = t + k;
                     if (k > 0 && (is_case[idx] || list[idx - 1].off + list[idx - 1].in.length != list[idx].off)) break;
                     if (is_interp[idx] || has_patch[idx] || vld_coal[idx] || vst_coal[idx] || vst_st_opt[idx]) break;
                     const char *sk = text + starts[idx];
                     const size_t lk = (size_t)(starts[idx + 1] - starts[idx]);
-                    if (find_word(sk, lk, "goto ") || find_word(sk, lk, "api->") || find_word(sk, lk, "L_dispatch")) break;
+                    if (find_word(sk, lk, "api->") || find_word(sk, lk, "L_dispatch")) break;
                     const int mn = list[idx].in.mnemonic;
-                    if (mn == M(RET)) { rlen = k + 1; break; }
-                    if (mn == M(CALL) || mn == M(JMP) || (cc_of(mn) >= 0 && cc_of(mn) < 16)) break;
+                    if (mn == M(RET)) {
+                        if (find_word(sk, lk, "goto ")) break;
+                        rlen = k + 1;
+                        break;
+                    }
+                    if (mn == M(CALL) || mn == M(JMP)) break;
+                    if (cc_of(mn) >= 0 && cc_of(mn) < 16) {
+                        if (cond_noret_count > 0 || list[idx].in.count < 1 || list[idx].in.op[0].type != OP_IMM)
+                            break;
+                        const uint64_t ntgt = list[idx].off + (uint64_t)list[idx].in.op[0].disp;
+                        if (ntgt < f.start || ntgt >= f.end) break;
+                        const Insn *nfound = bsearch(&ntgt, list, count, sizeof(*list), by_offset);
+                        if (!nfound || !is_noret_target_block(list, count, (size_t)(nfound - list), f)) break;
+                        const char *gpos = find_word(sk, lk, "goto ");
+                        if (!gpos || find_word(gpos + 5, lk - (size_t)(gpos - sk) - 5, "goto ")) break;
+                        char expected_lbl[32];
+                        snprintf(expected_lbl, sizeof(expected_lbl), "goto L_%" PRIx64 ";", ntgt);
+                        if (!find_word(sk, lk, expected_lbl)) break;
+                        if (falls_to(list, count, idx, f) != 0) break;
+                        ++cond_noret_count;
+                        continue;
+                    }
+                    if (find_word(sk, lk, "goto ")) break;
                     if (falls_to(list, count, idx, f) != 0) break;
                 }
                 if (!rlen) continue;
@@ -4581,6 +5196,12 @@ static void generate(Function fn, uint64_t *stats) {
             int self_xor = 0;
             const int kill = sync_kill_ex(&list[orig].in, 0, 0, &self_xor);
             sync_scan(seg, seg_len, kill, self_xor, NULL, 0);
+            for (size_t e = node_evs[node]; e < event_count; ++e) {
+                if (events[e].kind != EV_GOTO) continue;
+                const Insn *gt = bsearch(&events[e].target, list, count, sizeof(*list), by_offset);
+                if (!gt) { fprintf(stderr, "bbrecomp: clone goto L_%" PRIx64 " without its instruction\n", events[e].target); exit(1); }
+                events[e].target = (uint64_t)(gt - list);
+            }
             node_falls_next[node] = (uint8_t)(k + 1 < cb->len);
         }
     }
@@ -4607,7 +5228,10 @@ static void generate(Function fn, uint64_t *stats) {
                 const SyncEvent *v = &events[e];
                 if (v->kind == EV_WRITE) dirty |= v->mask;
                 else if (v->kind == EV_SPILL) mask[e] = dirty;
+                else if (v->kind == EV_SPILL_NOVEC) mask[e] = dirty & ~0xffff0000u;
+                else if (v->kind == EV_SPILL_COLD_VEC) mask[e] = dirty & 0xffff0000u;
                 else if (v->kind == EV_RELOAD || v->kind == EV_RELOAD_NOCS) dirty = 0;
+                else if (v->kind == EV_RELOAD_NOVEC || v->kind == EV_RELOAD_NOVEC_NOCS) dirty &= 0xffff0000u;
                 else if (v->kind == EV_DISPATCH) dispatch |= dirty;
                 else if (v->kind == EV_GOTO && (dirty_in[v->target] | dirty) != dirty_in[v->target]) {
                     dirty_in[v->target] |= dirty;
@@ -4639,11 +5263,14 @@ static void generate(Function fn, uint64_t *stats) {
                 const SyncEvent *v = &events[e];
                 if (v->kind == EV_USE) live |= v->mask;
                 else if (v->kind == EV_KILL) live &= ~v->mask;
-                else if (v->kind == EV_SPILL) live |= mask[e];
+                else if (v->kind == EV_SPILL || v->kind == EV_SPILL_NOVEC || v->kind == EV_SPILL_COLD_VEC) live |= mask[e];
                 else if (v->kind == EV_RELOAD) { mask[e] = live; live = 0; }
                 else if (v->kind == EV_RELOAD_IF) mask[e] = live;
                 else if (v->kind == EV_RELOAD_NOCS) { mask[e] = live & ~CS_GPR_MASK; live &= CS_GPR_MASK; }
                 else if (v->kind == EV_RELOAD_COLD_CS) { mask[e] = live & CS_GPR_MASK; }
+                else if (v->kind == EV_RELOAD_NOVEC) { mask[e] = live & ~0xffff0000u; live &= 0xffff0000u; }
+                else if (v->kind == EV_RELOAD_NOVEC_NOCS) { mask[e] = live & ~(0xffff0000u | CS_GPR_MASK); live &= (0xffff0000u | CS_GPR_MASK); }
+                else if (v->kind == EV_RELOAD_COLD_VEC) { mask[e] = live & 0xffff0000u; }
                 else if (v->kind == EV_GOTO) live |= live_in[v->target];
                 else if (v->kind == EV_DISPATCH) live |= live_dispatch;
             }
@@ -4656,7 +5283,14 @@ static void generate(Function fn, uint64_t *stats) {
     emit("    const uint64_t B = api->image_base;\n");
     if (!snippet_mode && base) emit("    __builtin_assume((B & 4095) == 0);\n");
     emit("    uint64_t r[16];\n");
-    if (vused) emit(use_v16 ? "    rc_v4u xv[16];\n" : "    BbVec xmm[16];\n");
+    if (vused) {
+        if (use_v16) {
+            emit("    rc_v4u xv[16];\n");
+            if (use_xh) emit("    rc_v4u xh[16];\n");
+        } else {
+            emit("    BbVec xmm[16];\n");
+        }
+    }
     emit("   ");
     sync_copy(out, entry, 1);
     emit("\n    int fk = FK_CPU, fz = 8, fcf = 0;\n    uint64_t fa = 0, fb = 0, fr = 0, dn = 0, fl = c->flags;\n");
@@ -4666,8 +5300,10 @@ static void generate(Function fn, uint64_t *stats) {
     size_t markers = 0;
     for (size_t e = 0; e < node_evs[total_nodes]; ++e) {
         const int ek = events[e].kind;
-        if (ek == EV_SPILL || ek == EV_RELOAD || ek == EV_RELOAD_IF ||
-            ek == EV_RELOAD_COLD_CS || ek == EV_RELOAD_NOCS) mask[markers++] = mask[e];
+        if (ek == EV_SPILL || ek == EV_SPILL_NOVEC || ek == EV_SPILL_COLD_VEC ||
+            ek == EV_RELOAD || ek == EV_RELOAD_IF ||
+            ek == EV_RELOAD_COLD_CS || ek == EV_RELOAD_NOCS ||
+            ek == EV_RELOAD_NOVEC || ek == EV_RELOAD_NOVEC_NOCS || ek == EV_RELOAD_COLD_VEC) mask[markers++] = mask[e];
     }
     marker_masks = mask;
     marker_next = 0;
@@ -4699,8 +5335,8 @@ static void generate(Function fn, uint64_t *stats) {
         const size_t cur_len = cloned_buf ? strlen(cloned_buf) : seg_len;
         if (vld_coal[i]) {
             const size_t p = vld_pos[i];
-            const char *from = v_is_v16[i] ? "rc_v16_ld(" : "rc_vld(";
-            const char *to = v_is_v16[i] ? "rc_v16_ld_plain(" : "rc_vld_plain(";
+            const char *from = v_is_v16[i] == 2 ? "rc_v32_ld_into(" : v_is_v16[i] ? "rc_v16_ld(" : "rc_vld(";
+            const char *to = v_is_v16[i] == 2 ? "rc_v32_ld_plain_into(" : v_is_v16[i] ? "rc_v16_ld_plain(" : "rc_vld_plain(";
             const size_t fl = strlen(from), tl = strlen(to);
             const size_t nlen = cur_len - fl + tl;
             char *buf = malloc(nlen);
@@ -4711,8 +5347,9 @@ static void generate(Function fn, uint64_t *stats) {
             free(buf);
         } else if (vst_coal[i]) {
             const size_t p = vst_pos[i];
-            const char *from = v_is_v16[i] ? "rc_v16_st(" : "rc_vst(";
-            const char *to = v_is_v16[i] ? "__atomic_thread_fence(__ATOMIC_ACQ_REL); rc_v16_st_plain("
+            const char *from = v_is_v16[i] == 2 ? "rc_v32_st(" : v_is_v16[i] ? "rc_v16_st(" : "rc_vst(";
+            const char *to = v_is_v16[i] == 2 ? "__atomic_thread_fence(__ATOMIC_ACQ_REL); rc_v32_st_plain("
+                           : v_is_v16[i] ? "__atomic_thread_fence(__ATOMIC_ACQ_REL); rc_v16_st_plain("
                                          : "__atomic_thread_fence(__ATOMIC_ACQ_REL); rc_vst_plain(";
             const size_t fl = strlen(from), tl = strlen(to);
             const size_t nlen = cur_len - fl + tl;
@@ -4724,8 +5361,8 @@ static void generate(Function fn, uint64_t *stats) {
             free(buf);
         } else if (vst_st_opt[i]) {
             const size_t p = vst_pos[i];
-            const char *from = v_is_v16[i] ? "rc_v16_st(" : "rc_vst(";
-            const char *to = v_is_v16[i] ? "rc_v16_st_st(" : "rc_vst_st(";
+            const char *from = v_is_v16[i] == 2 ? "rc_v32_st(" : v_is_v16[i] ? "rc_v16_st(" : "rc_vst(";
+            const char *to = v_is_v16[i] == 2 ? "rc_v32_st_st(" : v_is_v16[i] ? "rc_v16_st_st(" : "rc_vst_st(";
             const size_t fl = strlen(from), tl = strlen(to);
             const size_t nlen = cur_len - fl + tl;
             char *buf = malloc(nlen);
@@ -4888,6 +5525,10 @@ int main(int argc, char **argv) {
         const char *df_env = getenv("BB_RECOMP_DEAD_FLAGS");
         dead_flags_enabled = !(df_env && df_env[0] == '0');
     }
+    {
+        const char *sb_env = getenv("BB_RECOMP_TSO_SPILL_BAND");
+        tso_spill_band_enabled = !(sb_env && sb_env[0] == '0');
+    }
     if (getenv("BB_RECOMP_ANNOTATIONS") && *getenv("BB_RECOMP_ANNOTATIONS")) load_annotations(getenv("BB_RECOMP_ANNOTATIONS"));
     if (getenv("BB_RECOMP_LIVE_SITES") && *getenv("BB_RECOMP_LIVE_SITES")) load_live_sites(getenv("BB_RECOMP_LIVE_SITES"));
     /* OFFSET... or @LIST (one offset a line). */
@@ -4976,11 +5617,17 @@ int main(int argc, char **argv) {
      *    functions (plus known-pure direct import allowlist) for BB_RECOMP_TSO=stack. */
     if (!snippet_mode && !trace_points && function_count) {
         cs_verified = calloc(function_count, 1);
+        no_vec_verified = calloc(function_count, 1);
         param_noescape = calloc(function_count, 1);
         size_t *cs_edge_start = calloc(function_count, sizeof(*cs_edge_start));
         size_t *cs_edge_end = calloc(function_count, sizeof(*cs_edge_end));
         size_t *cs_edges = NULL;
         size_t cs_edge_count = 0, cs_edge_cap = 0;
+        size_t *nv_edge_start = calloc(function_count, sizeof(*nv_edge_start));
+        size_t *nv_edge_end = calloc(function_count, sizeof(*nv_edge_end));
+        size_t *nv_edges = NULL;
+        size_t nv_edge_count = 0, nv_edge_cap = 0;
+        FILE *nv_null_out = fopen("/dev/null", "wb");
         typedef struct {
             size_t fn_idx;
             Insn *list;
@@ -5260,6 +5907,101 @@ int main(int argc, char **argv) {
                 }
             }
 
+            /* ---- Vector-untouched (no_vec_verified) local check ---- */
+            if (!computed_jump && !has_ov_patch) {
+                int nv_ok = nv_null_out != NULL;
+                nv_edge_start[fi] = nv_edge_count;
+                for (size_t i = 0; i < count && nv_ok; ++i) {
+                    const BbInsn *in = &list[i].in;
+                    const int mn = in->mnemonic;
+                    if (tso_is_hard_dangerous_insn(in) || is_vec_insn_for_novec(in)) {
+                        nv_ok = 0;
+                        break;
+                    }
+                    if (mn == M(JMP) && in->count >= 1 && in->op[0].type != OP_IMM) {
+                        nv_ok = 0;
+                        break;
+                    }
+                    if (tso_is_out_of_func_jmp(list[i].off, in, f.start, f.end)) {
+                        const uint64_t tgt = list[i].off + (uint64_t)in->op[0].disp;
+                        const char *iname = direct_imports ? import_name(tgt) : NULL;
+                        if (iname && stub_got_offset(tgt) &&
+                            is_nonvec_direct_import(direct_import_kind(iname)))
+                            continue;
+                        const uint64_t *found = bsearch(&tgt, recompiled, function_count, sizeof(*recompiled), by_offset);
+                        if (!found) { nv_ok = 0; break; }
+                        if (nv_edge_count == nv_edge_cap) {
+                            nv_edge_cap = nv_edge_cap ? nv_edge_cap * 2 : 4096;
+                            nv_edges = realloc(nv_edges, nv_edge_cap * sizeof(*nv_edges));
+                        }
+                        nv_edges[nv_edge_count++] = (size_t)(found - recompiled);
+                        continue;
+                    }
+                    if (mn == M(CALL)) {
+                        if (noret[i]) continue;
+                        if (in->count < 1 || in->op[0].type != OP_IMM) { nv_ok = 0; break; }
+                        const uint64_t tgt = list[i].off + (uint64_t)in->op[0].disp;
+                        const char *iname = direct_imports ? import_name(tgt) : NULL;
+                        if (iname && stub_got_offset(tgt) &&
+                            is_nonvec_direct_import(direct_import_kind(iname)))
+                            continue;
+                        const uint64_t *found = bsearch(&tgt, recompiled, function_count, sizeof(*recompiled), by_offset);
+                        if (!found) { nv_ok = 0; break; }
+                        if (nv_edge_count == nv_edge_cap) {
+                            nv_edge_cap = nv_edge_cap ? nv_edge_cap * 2 : 4096;
+                            nv_edges = realloc(nv_edges, nv_edge_cap * sizeof(*nv_edges));
+                        }
+                        nv_edges[nv_edge_count++] = (size_t)(found - recompiled);
+                    }
+                }
+                if (nv_ok) {
+                    FILE *saved_out = out;
+                    const TsoMemStats saved_tso = tso_mem;
+                    const uint64_t saved_cs_calls = cs_calls_preserved;
+                    const uint64_t saved_nv_calls = no_vec_calls_preserved;
+                    const uint64_t saved_redir = pending_redir_site;
+                    const int saved_ord = func_ordered;
+                    const TsoStackInfo saved_stack = func_tso_stack;
+                    const int saved_cs_priv = current_cs_priv;
+                    const uint16_t saved_ro = ro_base_mask;
+                    const uint16_t saved_gp = guard_ptr_mask;
+                    const uint32_t saved_vused = vused;
+                    const int saved_v16 = use_v16, saved_xh = use_xh;
+                    uint64_t dummy_stats[3] = {0, 0, 0};
+                    out = nv_null_out;
+                    func_ordered = 1;
+                    func_tso_stack = (TsoStackInfo){0};
+                    current_cs_priv = 0;
+                    ro_base_mask = 0;
+                    guard_ptr_mask = 0;
+                    vused = 0;
+                    use_v16 = 0;
+                    use_xh = 0;
+                    for (size_t i = 0; i < count; ++i) {
+                        if (!translate(f, list[i].off, &list[i].in, dummy_stats)) {
+                            nv_ok = 0;
+                            break;
+                        }
+                    }
+                    out = saved_out;
+                    tso_mem = saved_tso;
+                    cs_calls_preserved = saved_cs_calls;
+                    no_vec_calls_preserved = saved_nv_calls;
+                    pending_redir_site = saved_redir;
+                    func_ordered = saved_ord;
+                    func_tso_stack = saved_stack;
+                    current_cs_priv = saved_cs_priv;
+                    ro_base_mask = saved_ro;
+                    guard_ptr_mask = saved_gp;
+                    vused = saved_vused;
+                    use_v16 = saved_v16;
+                    use_xh = saved_xh;
+                }
+                nv_edge_end[fi] = nv_edge_count;
+                if (nv_ok) no_vec_verified[fi] = 1;
+                else nv_edge_end[fi] = nv_edge_start[fi];
+            }
+
             /* ---- Collect candidate for interprocedural param_noescape ---- */
             if (!computed_jump && count <= 16384) {
                 const int jt_ok_cand = all_jt_bounds_verified && table_target_count > 0;
@@ -5415,6 +6157,27 @@ int main(int argc, char **argv) {
         free(cs_edge_end);
         free(cs_edges);
 
+        /* Greatest fixed point elimination for no_vec_verified[]. */
+        for (int changed = 1; changed;) {
+            changed = 0;
+            for (size_t fi = 0; fi < function_count; ++fi) {
+                if (!no_vec_verified[fi]) continue;
+                for (size_t e = nv_edge_start[fi]; e < nv_edge_end[fi]; ++e) {
+                    if (!no_vec_verified[nv_edges[e]]) {
+                        no_vec_verified[fi] = 0;
+                        changed = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        for (size_t fi = 0; fi < function_count; ++fi)
+            if (no_vec_verified[fi]) ++no_vec_verified_funcs;
+        free(nv_edge_start);
+        free(nv_edge_end);
+        free(nv_edges);
+        if (nv_null_out) fclose(nv_null_out);
+
         /* Up to 16-round bottom-up least fixed point for param_noescape[]. */
         if (tso_stack && ne_cand_count) {
             uint8_t *next_ne = calloc(function_count, 1);
@@ -5511,14 +6274,16 @@ int main(int argc, char **argv) {
     emit("    rc = api;\n    *count = sizeof(table) / sizeof(table[0]);\n    return table;\n}\n");
     fclose(out);
     const uint64_t tso_relaxed = tso_mem.ro + tso_mem.stack + tso_mem.cs + tso_mem.ret + tso_mem.func;
-    printf("%zu functions (%llu ordered, %llu relaxed; v16 %llu, bbvec %llu; stack_private %llu, callee_save_only %llu, fp_valid %llu, ro_got %zu, guard_got %s, noescape_fns %llu, cs_verified %llu, cs_calls %llu; direct imports %s; dead-flag elim %s: %" PRIu64 "/%" PRIu64 " = %.1f%%), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " epilogue ind tails, %" PRIu64 " indirect jumps left; ret clones %" PRIu64 "\n",
+    printf("%zu functions (%llu ordered, %llu relaxed; v16 %llu [zero_ymm %llu, xh %llu], bbvec %llu; stack_private %llu, spill_band %llu, canary_slot %llu, callee_save_only %llu, fp_valid %llu, ro_got %zu, guard_got %s, noescape_fns %llu, cs_verified %llu, cs_calls %llu, no_vec_verified %llu, no_vec_calls %llu; direct imports %s; dead-flag elim %s: %" PRIu64 "/%" PRIu64 " = %.1f%%), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " epilogue ind tails, %" PRIu64 " indirect jumps left; ret clones %" PRIu64 "\n",
            function_count, (unsigned long long)ordered_funcs, (unsigned long long)relaxed_funcs,
-           (unsigned long long)v16_funcs, (unsigned long long)bbvec_funcs,
-           (unsigned long long)stack_private_funcs, (unsigned long long)callee_save_funcs,
+           (unsigned long long)v16_funcs, (unsigned long long)v16_zero_ymm_funcs, (unsigned long long)v16_xh_funcs, (unsigned long long)bbvec_funcs,
+           (unsigned long long)stack_private_funcs, (unsigned long long)spill_band_funcs, (unsigned long long)canary_slot_funcs,
+           (unsigned long long)callee_save_funcs,
            (unsigned long long)fp_valid_funcs, ro_got_count,
            has_stack_chk_guard_got ? "yes" : "no",
            (unsigned long long)noescape_fn_count,
            (unsigned long long)cs_verified_funcs, (unsigned long long)cs_calls_preserved,
+           (unsigned long long)no_vec_verified_funcs, (unsigned long long)no_vec_calls_preserved,
            direct_imports ? "on" : "off",
            dead_flags_enabled ? "on" : "off", flag_writes_killed, flag_writes_total,
            flag_writes_total ? 100.0 * (double)flag_writes_killed / (double)flag_writes_total : 0.0,
@@ -5537,6 +6302,7 @@ int main(int argc, char **argv) {
            tso_mem.func, tso_mem.total ? 100.0 * (double)tso_mem.func / (double)tso_mem.total : 0.0,
            tso_mem.live, vld_vst_coalesced, (unsigned long long)vst_st_downgraded);
     free(cs_verified);
+    free(no_vec_verified);
     free(param_noescape);
     return 0;
 }
