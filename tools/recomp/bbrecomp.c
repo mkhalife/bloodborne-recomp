@@ -630,6 +630,8 @@ static int write_op(uint64_t off, const BbInsn *in, const BbOp *op, const char *
         Str a;
         int stack;
         if (!address(off, in, op, &a, &stack)) return 0;
+        if (func_tso_stack.canary_prologue_plain && off == func_tso_stack.canary_store_off &&
+            in->mnemonic == M(MOV) && op == &in->op[0]) stack |= TSO_STACK_PRIV;
         *s = str("%s(%s, %d, (%s));", st_fn(stack), a.s, op->size, v);
         return 1;
     }
@@ -1268,7 +1270,7 @@ static int v16read(uint64_t off, const BbInsn *in, const BbOp *op, Str *v) {
 
 static int v16write(uint64_t off, const BbInsn *in, const BbOp *op, const char *v, Str *s) {
     if (vreg(op)) {
-        if (use_xh) *s = str("xv[%d] = %s; xh[%d] = rc_v16_zero();", op->reg, v, op->reg);
+        if (use_xh && in->vex) *s = str("xv[%d] = %s; xh[%d] = rc_v16_zero();", op->reg, v, op->reg);
         else *s = str("xv[%d] = %s;", op->reg, v);
         return 1;
     }
@@ -1436,6 +1438,7 @@ static int translate_vector_v16_256(uint64_t off, const BbInsn *in) {
             return 1;
         }
         /* fall through */
+    case M(VHADDPS):
     case M(VORPS): case M(VORPD): case M(VPOR):
     case M(VANDPS): case M(VANDPD): case M(VPAND):
     case M(VANDNPS): case M(VANDNPD): case M(VPANDN):
@@ -1448,6 +1451,7 @@ static int translate_vector_v16_256(uint64_t off, const BbInsn *in) {
                        : (m == M(VORPS) || m == M(VORPD) || m == M(VPOR)) ? "rc_v16_or"
                        : (m == M(VANDPS) || m == M(VANDPD) || m == M(VPAND)) ? "rc_v16_and"
                        : (m == M(VANDNPS) || m == M(VANDNPD) || m == M(VPANDN)) ? "rc_v16_andn"
+                       : m == M(VHADDPS) ? "rc_v16_haddps"
                        : m == M(VADDPS) ? "rc_v16_addps" : m == M(VADDPD) ? "rc_v16_addpd"
                        : m == M(VSUBPS) ? "rc_v16_subps" : m == M(VSUBPD) ? "rc_v16_subpd"
                        : m == M(VMULPS) ? "rc_v16_mulps" : m == M(VMULPD) ? "rc_v16_mulpd"
@@ -1469,9 +1473,10 @@ static int translate_vector_v16_256(uint64_t off, const BbInsn *in) {
         }
         return 0;
     }
-    case M(VCVTDQ2PS): case M(VCVTTPS2DQ): {
+    case M(VMOVSHDUP): case M(VCVTDQ2PS): case M(VCVTTPS2DQ): {
         if (!vreg(&in->op[0])) return 0;
-        const char *fn = m == M(VCVTDQ2PS) ? "rc_v16_cvtdq2ps" : "rc_v16_cvttps2dq";
+        const char *fn = m == M(VMOVSHDUP) ? "rc_v16_movshdup"
+                       : m == M(VCVTDQ2PS) ? "rc_v16_cvtdq2ps" : "rc_v16_cvttps2dq";
         if (vreg(&in->op[1])) {
             emit("{ const rc_v4u rl = %s(xv[%d]), rh = %s(xh[%d]); xv[%d] = rl; xh[%d] = rh; }\n",
                  fn, in->op[1].reg, fn, in->op[1].reg, in->op[0].reg, in->op[0].reg);
@@ -1485,15 +1490,31 @@ static int translate_vector_v16_256(uint64_t off, const BbInsn *in) {
         }
         return 0;
     }
-    case M(VBLENDPS): case M(VBLENDPD): case M(VSHUFPS): case M(VSHUFPD): {
+    case M(VBLENDVPS): {
+        const VOps o = vops3(in);
+        if (in->count != 4 || !vreg(o.dst) || !vreg(o.s1) || !vreg(&in->op[3])) return 0;
+        const int mask = in->op[3].reg;
+        if (vreg(o.s2)) {
+            emit("{ const rc_v4u bl = xv[%d], bh = xh[%d]; ", o.s2->reg, o.s2->reg);
+        } else if (o.s2->type == OP_MEM && o.s2->size == 32) {
+            if (!address(off, in, o.s2, &ad, &stack)) return 0;
+            emit("{ rc_v4u bl, bh; %s(%s, &bl, &bh); ", vld32_op_fn(off, in, o.s2, stack), ad.s);
+        } else return 0;
+        emit("const rc_v4u rl = rc_v16_blendvps(xv[%d], bl, xv[%d]), "
+             "rh = rc_v16_blendvps(xh[%d], bh, xh[%d]); xv[%d] = rl; xh[%d] = rh; }\n",
+             o.s1->reg, mask, o.s1->reg, mask, o.dst->reg, o.dst->reg);
+        return 1;
+    }
+    case M(VCMPPS): case M(VBLENDPS): case M(VBLENDPD): case M(VSHUFPS): case M(VSHUFPD): {
         const VOps o = vops3(in);
         if (!o.imm || !vreg(o.dst) || !vreg(o.s1)) return 0;
-        const int imm = (int)o.imm->disp & 0xff;
+        const int imm = (int)o.imm->disp & (m == M(VCMPPS) ? 31 : 0xff);
         const int imm_lo = (m == M(VBLENDPS)) ? (imm & 0xf)
                          : (m == M(VBLENDPD) || m == M(VSHUFPD)) ? (imm & 0x3) : imm;
         const int imm_hi = (m == M(VBLENDPS)) ? ((imm >> 4) & 0xf)
                          : (m == M(VBLENDPD) || m == M(VSHUFPD)) ? ((imm >> 2) & 0x3) : imm;
-        const char *fn = m == M(VBLENDPS) ? "rc_v16_blendps" : m == M(VBLENDPD) ? "rc_v16_blendpd"
+        const char *fn = m == M(VCMPPS) ? "rc_v16_cmpps"
+                       : m == M(VBLENDPS) ? "rc_v16_blendps" : m == M(VBLENDPD) ? "rc_v16_blendpd"
                        : m == M(VSHUFPS) ? "rc_v16_shufps" : "rc_v16_shufpd";
         if (vreg(o.s2)) {
             emit("{ const rc_v4u rl = %s(xv[%d], xv[%d], %d), rh = %s(xh[%d], xh[%d], %d); xv[%d] = rl; xh[%d] = rh; }\n",
@@ -1527,7 +1548,98 @@ static int translate_vector_v16(uint64_t off, const BbInsn *in) {
         return translate_vector_v16_256(off, in);
     }
     Str a, b, mk, s;
+    /* Legacy SSE stays on the BbVec path, which preserves upper lanes. */
+    if (!in->vex) return 0;
+    const char *binary = NULL;
     switch (m) {
+    case M(VPMINSB): binary = "rc_v16_pminsb"; break;
+    case M(VPMINUB): binary = "rc_v16_pminub"; break;
+    case M(VPMINSW): binary = "rc_v16_pminsw"; break;
+    case M(VPMINUW): binary = "rc_v16_pminuw"; break;
+    case M(VPMINSD): binary = "rc_v16_pminsd"; break;
+    case M(VPMINUD): binary = "rc_v16_pminud"; break;
+    case M(VPMINSQ): binary = "rc_v16_pminsq"; break;
+    case M(VPMINUQ): binary = "rc_v16_pminuq"; break;
+    case M(VPMAXSB): binary = "rc_v16_pmaxsb"; break;
+    case M(VPMAXUB): binary = "rc_v16_pmaxub"; break;
+    case M(VPMAXSW): binary = "rc_v16_pmaxsw"; break;
+    case M(VPMAXUW): binary = "rc_v16_pmaxuw"; break;
+    case M(VPMAXSD): binary = "rc_v16_pmaxsd"; break;
+    case M(VPMAXUD): binary = "rc_v16_pmaxud"; break;
+    case M(VPMAXSQ): binary = "rc_v16_pmaxsq"; break;
+    case M(VPMAXUQ): binary = "rc_v16_pmaxuq"; break;
+    case M(VPCMPGTB): binary = "rc_v16_pcmpgtb"; break;
+    case M(VPCMPGTW): binary = "rc_v16_pcmpgtw"; break;
+    case M(VPCMPGTD): binary = "rc_v16_pcmpgtd"; break;
+    case M(VPCMPGTQ): binary = "rc_v16_pcmpgtq"; break;
+    case M(VPUNPCKLBW): binary = "rc_v16_punpcklbw"; break;
+    case M(VPUNPCKLWD): binary = "rc_v16_punpcklwd"; break;
+    case M(VPUNPCKLDQ): binary = "rc_v16_punpckldq"; break;
+    case M(VPUNPCKLQDQ): binary = "rc_v16_punpcklqdq"; break;
+    case M(VPUNPCKHBW): binary = "rc_v16_punpckhbw"; break;
+    case M(VPUNPCKHWD): binary = "rc_v16_punpckhwd"; break;
+    case M(VPUNPCKHDQ): binary = "rc_v16_punpckhdq"; break;
+    case M(VPUNPCKHQDQ): binary = "rc_v16_punpckhqdq"; break;
+    case M(VHADDPS): binary = "rc_v16_haddps"; break;
+    case M(VHSUBPS): binary = "rc_v16_hsubps"; break;
+    case M(VHADDPD): binary = "rc_v16_haddpd"; break;
+    default: break;
+    }
+    if (binary) {
+        /* EVEX qword min/max exposes k0 even for unmasked operations.
+         * Reject active masks and scalar broadcast operands. */
+        const int k0 = in->count == 4 && in->op[1].type == OP_REG && in->op[1].kind == RK_OTHER &&
+                       in->op[1].reg == (ZYDIS_REGISTER_K0 & 0xff);
+        const BbOp *lhs = &in->op[1 + k0], *rhs = &in->op[2 + k0];
+        if (in->count != 3 + k0 || !vreg(&in->op[0]) || !vreg(lhs) || rhs->size != 16 ||
+            !(vreg(rhs) || rhs->type == OP_MEM) ||
+            !v16read(off, in, lhs, &a) || !v16read(off, in, rhs, &b) ||
+            !v16write(off, in, &in->op[0], str("%s(%s, %s)", binary, a.s, b.s).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    switch (m) {
+    case M(VPEXTRB): case M(VPEXTRW): case M(VPEXTRD): case M(VPEXTRQ): case M(VEXTRACTPS): {
+        if (in->count != 3 || !vreg(&in->op[1]) || in->op[2].type != OP_IMM) return 0;
+        const unsigned imm = (unsigned)in->op[2].disp;
+        const Str lane = m == M(VPEXTRB) ? str("rc_v16_as_u8(x)[%u]", imm & 15)
+                       : m == M(VPEXTRW) ? str("rc_v16_as_u16(x)[%u]", imm & 7)
+                       : m == M(VPEXTRQ) ? str("rc_v16_as_u64(x)[%u]", imm & 1)
+                       : str("x[%u]", imm & 3);
+        BbOp dst = in->op[0];
+        if (gpr(&dst) && dst.size < 4) dst.size = 4;
+        if (!write_op(off, in, &dst, lane.s, &s)) return 0;
+        emit("{ const rc_v4u x = xv[%d]; %s }\n", in->op[1].reg, s.s);
+        return 1;
+    }
+    case M(VCVTSI2SS): case M(VCVTSI2SD): {
+        const VOps o = vops3(in);
+        if (in->count != 3 || !vreg(o.dst) || !vreg(o.s1) || (o.s2->size != 4 && o.s2->size != 8) ||
+            !read_op(off, in, o.s2, o.s2->size, &b)) return 0;
+        const int dbl = m == M(VCVTSI2SD);
+        if (!v16write(off, in, o.dst, dbl ? "rc_v16_from_d(x)" : "rc_v16_from_f(x)", &s)) return 0;
+        emit("{ %s x = %s(xv[%d]); x[0] = (%s)(%s)(%s); %s }\n",
+             dbl ? "rc_v2d" : "rc_v4f", dbl ? "rc_v16_as_d" : "rc_v16_as_f", o.s1->reg,
+             dbl ? "double" : "float", o.s2->size == 8 ? "int64_t" : "int32_t", b.s, s.s);
+        return 1;
+    }
+    case M(VCVTTSS2SI): case M(VCVTTSD2SI): {
+        const BbOp *d = &in->op[0];
+        if (in->count != 2 || !gpr(d) || (d->size != 4 && d->size != 8) ||
+            !v16read(off, in, &in->op[1], &a) ||
+            !write_op(off, in, d, d->size == 8 ? "(uint64_t)rc_f2i64(x, 1, c->mxcsr)"
+                                                : "(uint32_t)rc_f2i32(x, 1, c->mxcsr)", &s)) return 0;
+        emit("{ const double x = %s(%s)[0]; %s }\n",
+             m == M(VCVTTSD2SI) ? "rc_v16_as_d" : "rc_v16_as_f", a.s, s.s);
+        return 1;
+    }
+    case M(VPTEST): case M(VTESTPS): case M(VTESTPD): {
+        if (!v16read(off, in, &in->op[0], &a) || !v16read(off, in, &in->op[1], &b)) return 0;
+        const char *mask = m == M(VTESTPS) ? "0x8000000080000000ull" :
+                           m == M(VTESTPD) ? "0x8000000000000000ull" : "~0ull";
+        emit("fl = rc_v16_test(" FLAGS_NOW ", %s, %s, %s); fk = FK_CPU;\n", a.s, b.s, mask);
+        return 1;
+    }
     case M(VMOVAPS): case M(VMOVUPS): case M(VMOVAPD): case M(VMOVUPD): case M(VMOVDQA): case M(VMOVDQU):
     case M(VLDDQU): case M(VMOVNTPS): case M(VMOVNTDQ): case M(VMOVNTPD): case M(VMOVNTDQA):
         if (!v16read(off, in, &in->op[1], &a) || !v16write(off, in, &in->op[0], a.s, &s)) return 0;
@@ -1629,10 +1741,11 @@ static int translate_vector_v16(uint64_t off, const BbInsn *in) {
              a.s, b.s, dbl ? "rc_v16_as_d" : "rc_v16_as_f", dbl ? "rc_v16_as_d" : "rc_v16_as_f");
         return 1;
     }
-    case M(VSHUFPS): case M(VSHUFPD): {
+    case M(VBLENDPS): case M(VBLENDPD): case M(VSHUFPS): case M(VSHUFPD): {
         const VOps o = vops3(in);
         if (!o.imm || !v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
-        const char *fn = m == M(VSHUFPS) ? "rc_v16_shufps" : "rc_v16_shufpd";
+        const char *fn = m == M(VBLENDPS) ? "rc_v16_blendps" : m == M(VBLENDPD) ? "rc_v16_blendpd"
+                       : m == M(VSHUFPS) ? "rc_v16_shufps" : "rc_v16_shufpd";
         if (!v16write(off, in, o.dst, str("%s(%s, %s, %d)", fn, a.s, b.s, (int)o.imm->disp & 0xff).s, &s)) return 0;
         emit("%s\n", s.s);
         return 1;
@@ -2330,9 +2443,10 @@ static int translate_vector(uint64_t off, const BbInsn *in) {
         emit(" %s }\n", s.s);
         return 1;
     }
-    case M(PTEST): case M(VPTEST): case M(VTESTPS): {
+    case M(PTEST): case M(VPTEST): case M(VTESTPS): case M(VTESTPD): {
         if (!vread(off, in, &in->op[0], &a) || !vread(off, in, &in->op[1], &b)) return 0;
-        const uint64_t lane = m == M(VTESTPS) ? UINT64_C(0x8000000080000000) : ~UINT64_C(0);
+        const uint64_t lane = m == M(VTESTPS) ? UINT64_C(0x8000000080000000) :
+                              m == M(VTESTPD) ? UINT64_C(0x8000000000000000) : ~UINT64_C(0);
         emit("{ const BbVec a = %s, b = %s; uint64_t and_ = 0, andn = 0; for (int i = 0; i < %d; ++i) { and_ |= a.q[i] & b.q[i] & 0x%" PRIx64 "ull; "
              "andn |= ~a.q[i] & b.q[i] & 0x%" PRIx64 "ull; } fl = (" FLAGS_NOW " & ~(uint64_t)F_ARITH) | (and_ ? 0 : F_ZF) | (andn ? 0 : F_CF); "
              "fk = FK_CPU; }\n", a.s, b.s, w / 8, lane, lane);
@@ -3579,7 +3693,7 @@ static uint16_t flag_kills_of(const BbInsn *in, int is_interp, int has_patch) {
     case M(ADD): case M(SUB): case M(CMP): case M(AND): case M(OR): case M(XOR): case M(TEST):
     case M(NEG): case M(XADD): case M(CMPXCHG): case M(ADC): case M(SBB):
     case M(POPCNT): case M(ANDN): case M(BEXTR): case M(BLSR): case M(BLSI): case M(BLSMSK):
-    case M(PTEST): case M(VPTEST): case M(VTESTPS):
+    case M(PTEST): case M(VPTEST): case M(VTESTPS): case M(VTESTPD):
         return (uint16_t)F_ARITH;
     case M(INC): case M(DEC):
         return (uint16_t)(F_PF | F_AF | F_ZF | F_SF | F_OF); /* never CF */
@@ -3684,7 +3798,7 @@ static int sync_kill_ex(const BbInsn *in, int is_interp, int has_patch, int *sel
         if (is_vec_self_xor(in)) { *self_xor = 1; return 16 + d->reg; }
         switch (m) {
         case M(VCOMISS): case M(VUCOMISS): case M(VCOMISD): case M(VUCOMISD):
-        case M(VPTEST): case M(VTESTPS): case M(VMASKMOVDQU):
+        case M(VPTEST): case M(VTESTPS): case M(VTESTPD): case M(VMASKMOVDQU):
         case M(VMASKMOVPS): case M(VMASKMOVPD): case M(VPMASKMOVD): case M(VPMASKMOVQ):
         case M(VGATHERDPS): case M(VGATHERDPD): case M(VGATHERQPS): case M(VGATHERQPD):
         case M(VPGATHERDD): case M(VPGATHERDQ): case M(VPGATHERQD): case M(VPGATHERQQ):
@@ -4115,7 +4229,7 @@ static uint16_t ro_written_gpr_mask(const BbInsn *in) {
         m == M(PUSHF) || m == M(PUSHFD) || m == M(PUSHFQ) || m == M(LAHF) || m == M(SAHF) ||
         m == M(COMISS) || m == M(VCOMISS) || m == M(UCOMISS) || m == M(VUCOMISS) ||
         m == M(COMISD) || m == M(VCOMISD) || m == M(UCOMISD) || m == M(VUCOMISD) ||
-        m == M(PTEST) || m == M(VPTEST) || m == M(VTESTPS) || m == M(VZEROUPPER) || m == M(VZEROALL))
+        m == M(PTEST) || m == M(VPTEST) || m == M(VTESTPS) || m == M(VTESTPD) || m == M(VZEROUPPER) || m == M(VZEROALL))
         return 0;
     if (m == M(PUSH)) return (uint16_t)(1u << RSP);
     if (m == M(POP)) {
@@ -4417,6 +4531,7 @@ static int is_vec_256_supported_xh(const BbInsn *in) {
                ((in->op[2].type == OP_REG && in->op[2].kind == RK_VEC && in->op[2].reg < 16) ||
                 (in->op[2].type == OP_MEM && in->op[2].size == 32));
     case M(VXORPS): case M(VXORPD): case M(VPXOR):
+    case M(VHADDPS):
     case M(VORPS): case M(VORPD): case M(VPOR):
     case M(VANDPS): case M(VANDPD): case M(VPAND):
     case M(VANDNPS): case M(VANDNPD): case M(VPANDN):
@@ -4430,14 +4545,18 @@ static int is_vec_256_supported_xh(const BbInsn *in) {
                ((o.s2->type == OP_REG && o.s2->kind == RK_VEC && o.s2->reg < 16) ||
                 (o.s2->type == OP_MEM && o.s2->size == 32));
     }
-    case M(VCVTDQ2PS): case M(VCVTTPS2DQ):
+    case M(VMOVSHDUP): case M(VCVTDQ2PS): case M(VCVTTPS2DQ):
         return in->count >= 2 &&
                in->op[0].type == OP_REG && in->op[0].kind == RK_VEC && in->op[0].reg < 16 &&
                ((in->op[1].type == OP_REG && in->op[1].kind == RK_VEC && in->op[1].reg < 16) ||
                 (in->op[1].type == OP_MEM && in->op[1].size == 32));
-    case M(VBLENDPS): case M(VBLENDPD): case M(VSHUFPS): case M(VSHUFPD): {
+    case M(VBLENDVPS):
+        if (in->count != 4 || in->op[3].type != OP_REG || in->op[3].kind != RK_VEC ||
+            in->op[3].reg >= 16 || in->op[3].size != 32) return 0;
+        /* fall through */
+    case M(VCMPPS): case M(VBLENDPS): case M(VBLENDPD): case M(VSHUFPS): case M(VSHUFPD): {
         const VOps o = vops3(in);
-        return o.imm && o.dst && o.s1 && o.s2 &&
+        return (m == M(VBLENDVPS) || o.imm) && o.dst && o.s1 && o.s2 &&
                o.dst->type == OP_REG && o.dst->kind == RK_VEC && o.dst->reg < 16 &&
                o.s1->type == OP_REG && o.s1->kind == RK_VEC && o.s1->reg < 16 &&
                ((o.s2->type == OP_REG && o.s2->kind == RK_VEC && o.s2->reg < 16) ||
@@ -4724,6 +4843,7 @@ static void generate(Function fn, uint64_t *stats) {
         if (!tso_spill_band_enabled) {
             func_tso_stack.has_priv_spill_band = 0;
             func_tso_stack.has_canary_slot = 0;
+            func_tso_stack.canary_prologue_plain = 0;
         }
     } else {
         func_tso_stack = (TsoStackInfo){0};
@@ -4826,6 +4946,7 @@ static void generate(Function fn, uint64_t *stats) {
                 if (!tso_spill_band_enabled) {
                     func_tso_stack.has_priv_spill_band = 0;
                     func_tso_stack.has_canary_slot = 0;
+                    func_tso_stack.canary_prologue_plain = 0;
                 }
             } else {
                 func_tso_stack = (TsoStackInfo){0};

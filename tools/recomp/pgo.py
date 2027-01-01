@@ -7,8 +7,9 @@ Subcommands:
       and optionally generates a Darwin Mach-O order file in the same run.
 
   pgo.py order IN.profdata -o OUT.order [--min-count N] [--limit N] [--prefix PREFIX] [--top N]
-      Inspects IN.profdata via `llvm-profdata show --counts --all-functions`, sorts hot functions
-      descending by maximum execution count, and writes a Mach-O order file with leading `_`.
+      Inspects IN.profdata via `llvm-profdata show --counts --all-functions`, ranks functions by
+      descending total count, descending maximum count, then ascending name, and writes a
+      Mach-O order file with leading `_`.
 
 Works with both Clang IR PGO (-fprofile-generate) and Front-end PGO (-fprofile-instr-generate).
 """
@@ -186,7 +187,7 @@ def generate_order_file(profdata, output, tool_cmd, min_count=1, limit=0, prefix
         else:
             by_name[name] = (max(prev[0], max_c), prev[1] + sum_c)
 
-    ranked = sorted(by_name.items(), key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]))
+    ranked = sorted(by_name.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))
     if limit > 0:
         ranked = ranked[:limit]
     if not ranked:

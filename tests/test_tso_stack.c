@@ -1863,7 +1863,7 @@ static void test_spill_band_and_canary_slot(void) {
     assert(tso_op_is_priv_stack(sb, &bad_below) == 0);
 
     /* 2. Positive (RSP-relative + outgoing-arg exclusion): [rsp + 0] and [rsp + 0x20] written before
-     *    CALL are both excluded (gap > 16B still treated as outgoing args below 0x80); spill at
+     *    CALL are separated by a gap > 16B. Both are excluded. The spill at
      *    [rsp + 0x40] below escaping LEA [rsp + 0x80] IS private. */
     TsoInsn rsp_band[] = {
         mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0xc0, 4)),
@@ -1888,11 +1888,20 @@ static void test_spill_band_and_canary_slot(void) {
     assert(tso_op_is_priv_stack(sr, &sp40) == 1);
     assert(tso_op_is_priv_stack(sr, &esc80) == 0);
 
-    /* 2b. Adversarial: RSP-relative write starting at [rsp + 0x10] (no [rsp + 0] write) still excluded. */
-    rsp_band[1] = mk_in(0x04, M(MOV), 2, mk_mem(RSP, 0x10, 8), mk_reg(RAX, 8));
-    rsp_band[2] = mk_in(0x08, M(NOP), 0, none_op(), none_op());
-    TsoStackInfo sr_off10 = analyze_stack_frame(rsp_band, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c);
-    assert(sr_off10.has_priv_spill_band == 1 && sr_off10.spill_lo == 0x18 && sr_off10.spill_hi == 0x80);
+    /* 2b. The second call can reuse the first two arguments. */
+    TsoInsn reused[] = {
+        rsp_band[0], rsp_band[1],
+        mk_in(0x08, M(MOV), 2, mk_mem(RSP, 8, 8), mk_reg(RBX, 8)),
+        mk_in(0x0c, M(CALL), 1, mk_imm(0x100, 4), none_op()),
+        mk_in(0x10, M(MOV), 2, mk_mem(RSP, 16, 8), mk_reg(RCX, 8)),
+        mk_in(0x14, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 96)),
+        mk_in(0x18, M(CALL), 1, mk_imm(0x200, 4), none_op()),
+        mk_in(0x1c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0xc0, 4)),
+        mk_in(0x20, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo sr_off10 = analyze_stack_frame(reused, 9, NULL, 0, NULL, 0, 0, 0, 0x24);
+    assert(sr_off10.has_priv_spill_band && sr_off10.spill_lo == 24 && sr_off10.spill_hi == 96);
+    assert(!tso_op_is_priv_stack(sr_off10, &reused[4].in.op[0]));
 
     /* 3. Non-escaping LEA at [rbp - 0x60] ignored when callee_noescape is known (so spill_hi stays
      *    -0x40), and conservatively kept as -0x60 when callee_noescape is NULL. */
@@ -2017,6 +2026,33 @@ static void test_spill_band_and_canary_slot(void) {
     assert(tso_op_is_priv_stack(sc_only, &can_4) == 0);
     assert(tso_op_is_priv_stack(sc, &esc_p10) == 0);
 
+    /* A store before the guard may already have published a stack pointer. */
+    TsoInsn early[16];
+    memcpy(early, canary_ok, 5 * sizeof(*early));
+    early[5] = mk_in(0x14, M(MOV), 2, mk_mem(RSI, 0, 8), mk_reg(RDI, 8));
+    for (size_t j = 6; j < 16; ++j) {
+        early[j] = canary_ok[j-1];
+        early[j].off += 4;
+    }
+    TsoStackInfo se = analyze_stack_frame_ip_guard(early, 16, NULL, 0, NULL, 0, 0,
+                                                   0, 64, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
+    assert(!se.canary_prologue_plain && !se.has_canary_slot);
+
+    /* A derived pointer can publish the guard after the entry store. */
+    TsoInsn alias[15];
+    memcpy(alias, canary_ok, sizeof(alias));
+    alias[5].in.op[0].disp = -32;
+    alias[6].in.op[1].disp = -16;
+    alias[7] = mk_in(0x1c, M(SUB), 2, mk_reg(RDI, 8), mk_imm(16, 1));
+    alias[8] = mk_in(0x20, M(CALL), 1, mk_imm(0x100, 4), none_op());
+    alias[9] = mk_in(0x24, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RBP, -32, 8));
+    alias[10] = mk_in(0x28, M(NOP), 0, none_op(), none_op());
+    alias[11] = mk_in(0x2c, M(NOP), 0, none_op(), none_op());
+    TsoStackInfo sa = analyze_stack_frame_ip_guard(alias, 15, NULL, 0, NULL, 0, 0,
+                                                   0, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
+    assert(sa.canary_prologue_plain && sa.canary_store_off == 0x14 && !sa.has_canary_slot);
+    assert(!tso_op_is_priv_stack(sa, &alias[9].in.op[1]));
+
     /* Negative canary: overwritten in body -> rejected. */
     canary_ok[8] = mk_in(0x20, M(MOV), 2, mk_mem(RBP, -8, 8), mk_reg(RBX, 8));
     TsoStackInfo sc_ow = analyze_stack_frame_ip_guard(canary_ok, 15, NULL, 0, NULL, 0, 0,
@@ -2027,13 +2063,15 @@ static void test_spill_band_and_canary_slot(void) {
     canary_ok[8] = mk_in(0x20, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RBP, -8));
     TsoStackInfo sc_lea = analyze_stack_frame_ip_guard(canary_ok, 15, NULL, 0, NULL, 0, 0,
                                                        0x00, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
-    assert(sc_lea.has_canary_slot == 0);
+    assert(!sc_lea.has_canary_slot && !sc_lea.canary_prologue_plain);
 
     /* Negative canary: address-taken below canary via LEA [rbp - 0x40] -> rejected. */
     canary_ok[8] = mk_in(0x20, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RBP, -0x40));
     TsoStackInfo sc_below = analyze_stack_frame_ip_guard(canary_ok, 15, NULL, 0, NULL, 0, 0,
                                                          0x00, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
-    assert(sc_below.has_canary_slot == 0);
+    assert(!sc_below.has_canary_slot && sc_below.canary_prologue_plain);
+    assert(sc_below.canary_store_off == 0x14);
+    assert(!tso_op_is_priv_stack(sc_below, &canary_ok[11].in.op[1]));
 
     /* Negative canary: GPR copy of RBP -> rejected. */
     canary_ok[8] = mk_in(0x20, M(MOV), 2, mk_reg(RBX, 8), mk_reg(RBP, 8));
@@ -2080,6 +2118,135 @@ static void test_spill_band_and_canary_slot(void) {
     assert(sc_avx.has_canary_slot == 0);
 }
 
+static void test_spill_band_bounds(void) {
+    TsoInsn avx[] = {
+        mk_in(0, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(4, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(8, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1)),
+        mk_in(12, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(16, M(MOV), 2, mk_mem(RSP, 0x60, 8), mk_reg(RAX, 8)),
+        mk_in(20, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 0x70)),
+        mk_in(24, M(CALL), 1, mk_imm(256, 4), none_op()),
+        mk_in(28, M(MOV), 2, mk_reg(RSP, 8), mk_reg(RBP, 8)),
+        mk_in(32, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(36, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo info = analyze_stack_frame(avx, 10, NULL, 0, NULL, 0, 0, 0, 40);
+    assert(info.has_priv_spill_band && !info.spill_use_rbp && info.spill_lo == 0x68 && info.spill_hi == 0x70);
+    assert(!tso_op_is_priv_stack(info, &avx[4].in.op[0]));
+
+    /* The isolated +24 write before the last returning call counts too. */
+    TsoInsn edges[] = {
+        mk_in(0, M(MOV), 2, mk_mem(RSP, 0, 8), mk_reg(RAX, 8)),
+        mk_in(4, M(JMP), 1, mk_imm(12, 4), none_op()),
+        mk_in(8, M(MOV), 2, mk_mem(RSP, 8, 8), mk_reg(RAX, 8)),
+        mk_in(12, M(CALL), 1, mk_imm(256, 4), none_op()),
+        mk_in(16, M(CALL), 1, mk_imm(256, 4), none_op()),
+        mk_in(20, M(MOV), 2, mk_mem(RSP, 24, 8), mk_reg(RAX, 8)),
+        mk_in(24, M(CALL), 1, mk_imm(256, 4), none_op()),
+        mk_in(28, M(RET), 0, none_op(), none_op()),
+    };
+    const uint8_t noret[8] = {[3] = 1};
+    assert(tso_outgoing_prefix(edges, 5, noret, NULL, NULL, 0) == 8);
+    assert(tso_outgoing_prefix(edges, 8, noret, NULL, NULL, 0) == 32);
+    edges[1] = mk_in(4, M(JMP), 1, mk_reg(RDX, 8), none_op());
+    const uint64_t jt[] = {16, 24};
+    assert(tso_outgoing_prefix(edges, 8, noret, NULL, jt, 2) == 32);
+
+    /* Distinct stores, repeated stores, distinct and repeated LEA seeds. */
+    TsoInsn many[160];
+    size_t n = 0;
+    many[n] = mk_in(4*n, M(SUB), 2, mk_reg(RSP, 8), mk_imm(2048, 4));
+    ++n;
+    for (int j = 0; j < 80; ++j, ++n)
+        many[n] = mk_in(4*n, M(MOV), 2, mk_mem(RSP, 8*(j%70), 8), mk_reg(RSI, 8));
+    for (int j = 0; j < 48; ++j, ++n)
+        many[n] = mk_in(4*n, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 1024 + 8*(j%40)));
+    many[n] = mk_in(4*n, M(CALL), 1, mk_imm(256, 4), none_op());
+    ++n;
+    many[n] = mk_in(4*n, M(ADD), 2, mk_reg(RSP, 8), mk_imm(2048, 4));
+    ++n;
+    many[n] = mk_in(4*n, M(RET), 0, none_op(), none_op());
+    ++n;
+    info = analyze_stack_frame(many, n, NULL, 0, NULL, 0, 0, 0, 4*n);
+    assert(info.has_priv_spill_band && info.spill_lo == 560 && info.spill_hi == 1024);
+    /* An earlier escape must not hide arithmetic on a later duplicate seed. */
+    many[n-6] = mk_in(4*(n-6), M(CALL), 1, mk_imm(256, 4), none_op());
+    many[n-4] = mk_in(4*(n-4), M(SUB), 2, mk_reg(RDI, 8), mk_imm(32, 1));
+    assert(!analyze_stack_frame(many, n, NULL, 0, NULL, 0, 0, 0, 4*n).has_priv_spill_band);
+
+    TsoInsn idx[] = {
+        mk_in(0, M(SUB), 2, mk_reg(RSP, 8), mk_imm(128, 4)),
+        mk_in(4, M(MOV), 2, mk_reg(RCX, 4), mk_reg(RDX, 4)),
+        mk_in(8, M(NOP), 0, none_op(), none_op()),
+        mk_in(12, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 64)),
+        mk_in(16, M(AND), 2, mk_reg(RDI, 4), mk_imm(-16, 1)),
+        mk_in(20, M(CALL), 1, mk_imm(256, 4), none_op()),
+        mk_in(24, M(ADD), 2, mk_reg(RSP, 8), mk_imm(128, 4)),
+        mk_in(28, M(RET), 0, none_op(), none_op()),
+    };
+    idx[3].in.op[1].index = RCX;
+    idx[3].in.op[1].scale = 4;
+    for (int width = 1; width <= 8; width *= 2) {
+        idx[4].in.op[0].size = width;
+        info = analyze_stack_frame_ip(idx, 8, NULL, 0, NULL, 0, 0, 0, 32, NULL, 0,
+                                      mock_callee_noescape, NULL, NULL, 0, 0);
+        assert(!info.stack_private);
+        if (width == 4) assert(info.has_priv_spill_band && info.spill_hi == 64);
+        else assert(!info.has_priv_spill_band);
+    }
+    /* A variable shift count can be zero, so it cannot prove a dword write. */
+    idx[4] = mk_in(16, M(SHR), 2, mk_reg(RDI, 4), mk_reg(RCX, 1));
+    assert(!analyze_stack_frame(idx, 8, NULL, 0, NULL, 0, 0, 0, 32).has_priv_spill_band);
+
+    /* A proven first index does not prove the index on a derived base. */
+    TsoInsn derived[] = {
+        idx[0], idx[1], idx[2], idx[3],
+        mk_in(16, M(MOV), 2, mk_reg(RAX, 8), mk_imm(-32, 8)),
+        mk_in(20, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RDI, 0)),
+        mk_in(24, M(CALL), 1, mk_imm(256, 4), none_op()),
+        mk_in(28, M(MOV), 2, mk_mem(RSP, 32, 4), mk_reg(RDX, 4)),
+        mk_in(32, M(ADD), 2, mk_reg(RSP, 8), mk_imm(128, 4)),
+        mk_in(36, M(RET), 0, none_op(), none_op()),
+    };
+    derived[5].in.op[1].index = RAX;
+    derived[5].in.op[1].scale = 1;
+    info = analyze_stack_frame(derived, 10, NULL, 0, NULL, 0, 0, 0, 40);
+    assert(!info.has_priv_spill_band && !tso_op_is_priv_stack(info, &derived[7].in.op[0]));
+    derived[4] = mk_in(16, M(MOV), 2, mk_reg(RAX, 4), mk_reg(RDX, 4));
+    assert(analyze_stack_frame(derived, 10, NULL, 0, NULL, 0, 0, 0, 40).has_priv_spill_band);
+    /* AND edi zero-extends but cannot erase taint before 64-bit reconstruction. */
+    derived[4] = mk_in(16, M(AND), 2, mk_reg(RDI, 4), mk_imm(-16, 1));
+    derived[5] = mk_in(20, M(ADD), 2, mk_reg(RDI, 8), mk_reg(RAX, 8));
+    assert(!analyze_stack_frame(derived, 10, NULL, 0, NULL, 0, 0, 0, 40).has_priv_spill_band);
+
+    idx[4] = mk_in(16, M(NOP), 0, none_op(), none_op());
+    const uint64_t target = 12;
+    assert(!analyze_stack_frame(idx, 8, &target, 1, NULL, 0, 0, 0, 32).has_priv_spill_band);
+    idx[2] = mk_in(8, M(MOVSXD), 2, mk_reg(RCX, 8), mk_reg(RCX, 4));
+    assert(!analyze_stack_frame(idx, 8, NULL, 0, NULL, 0, 0, 0, 32).has_priv_spill_band);
+    idx[2] = mk_in(8, M(NEG), 1, mk_reg(RCX, 8), none_op());
+    assert(!analyze_stack_frame(idx, 8, NULL, 0, NULL, 0, 0, 0, 32).has_priv_spill_band);
+}
+
+static void test_taint_dead_ends(void) {
+    TsoInsn list[] = {
+        mk_in(0, M(SUB), 2, mk_reg(RSP, 8), mk_imm(64, 4)),
+        mk_in(4, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, 32)),
+        mk_in(8, M(UD2), 0, none_op(), none_op()),
+        mk_in(12, M(MOV), 2, mk_mem(RSI, 0, 8), mk_reg(RAX, 8)),
+        mk_in(16, M(ADD), 2, mk_reg(RSP, 8), mk_imm(64, 4)),
+        mk_in(20, M(RET), 0, none_op(), none_op()),
+    };
+    const int ends[] = {M(UD2), M(HLT), M(INT3)};
+    for (int i = 0; i < 3; ++i) {
+        list[2].in.mnemonic = ends[i];
+        TsoStackInfo info = analyze_stack_frame(list, 6, NULL, 0, NULL, 0, 0, 0, 24);
+        assert(info.stack_private == (ends[i] != M(INT3)));
+        assert(!info.has_priv_spill_band);
+    }
+}
+
 int main(void) {
     test_pure_fp_and_bounds();
     test_lea_and_rsp_escapes();
@@ -2107,6 +2274,8 @@ int main(void) {
     test_redzone_spill_with_call();
     test_large_func_over_4096();
     test_spill_band_and_canary_slot();
+    test_spill_band_bounds();
+    test_taint_dead_ends();
     puts("test_tso_stack: PASS");
     return 0;
 }
