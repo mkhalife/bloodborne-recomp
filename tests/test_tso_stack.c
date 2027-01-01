@@ -1699,6 +1699,137 @@ static void test_large_func_over_4096(void) {
     free(fn);
 }
 
+static void test_frameless_and_redzone_spill_taint(void) {
+    /* 1. Positive: frameless fixed-frame spill to [rsp + 0x10], reload into RCX, dereference only. */
+    TsoInsn fr_ok[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x04, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x08, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, 0x20)),
+        mk_in(0x0c, M(MOV), 2, mk_mem(RSP, 0x10, 8), mk_reg(RAX, 8)),
+        mk_in(0x10, M(MOV), 2, mk_reg(RCX, 8), mk_mem(RSP, 0x10, 8)),
+        mk_in(0x14, M(MOV), 2, mk_mem(RCX, 0, 8), mk_reg(RDI, 8)),
+        mk_in(0x18, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x1c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x20, M(POP), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x24, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo s1 = analyze_stack_frame(fr_ok, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28);
+    assert(s1.stack_private == 1 && s1.fp_valid == 0 && s1.frame_depth == 0x48 && s1.leaf_lea_private == 1);
+
+    /* 2. Negative: reload spilled tainted ptr from [rsp + 0x10] and return it in RAX. */
+    fr_ok[6] = mk_in(0x18, M(MOV), 2, mk_reg(RAX, 8), mk_reg(RCX, 8));
+    assert(analyze_stack_frame(fr_ok, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28).stack_private == 0);
+
+    /* 3. Negative: spill into saved-register slot [rsp + 0x40] (frame_depth=0x48, callee_saved=8). */
+    fr_ok[3] = mk_in(0x0c, M(MOV), 2, mk_mem(RSP, 0x40, 8), mk_reg(RAX, 8));
+    fr_ok[4] = mk_in(0x10, M(MOV), 2, mk_reg(RCX, 8), mk_mem(RSP, 0x40, 8));
+    fr_ok[6] = mk_in(0x18, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4));
+    assert(analyze_stack_frame(fr_ok, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28).stack_private == 0);
+
+    /* 4. Negative: unaligned [rsp + 0x14] spill slot rejected. */
+    fr_ok[3] = mk_in(0x0c, M(MOV), 2, mk_mem(RSP, 0x14, 8), mk_reg(RAX, 8));
+    fr_ok[4] = mk_in(0x10, M(MOV), 2, mk_reg(RCX, 8), mk_mem(RSP, 0x14, 8));
+    assert(analyze_stack_frame(fr_ok, 10, NULL, 0, NULL, 0, 0, 0x00, 0x28).stack_private == 0);
+
+    /* 5. Positive: frameless red-zone leaf spill to [rsp - 8] and [rsp - 0x80]. */
+    TsoInsn rz_ok[] = {
+        mk_in(0x00, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, -0x20)),
+        mk_in(0x04, M(MOV), 2, mk_mem(RSP, -8, 8), mk_reg(RAX, 8)),
+        mk_in(0x08, M(MOV), 2, mk_reg(RCX, 8), mk_mem(RSP, -8, 8)),
+        mk_in(0x0c, M(MOV), 2, mk_mem(RCX, 0, 8), mk_reg(RDI, 8)),
+        mk_in(0x10, M(MOV), 2, mk_mem(RSP, -0x80, 8), mk_reg(RAX, 8)),
+        mk_in(0x14, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x18, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo srz = analyze_stack_frame(rz_ok, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c);
+    assert(srz.stack_private == 1 && srz.is_leaf == 1 && srz.leaf_lea_private == 1);
+
+    /* 6. Negative: red-zone spill below -128 ([rsp - 0x88]) rejected. */
+    rz_ok[4] = mk_in(0x10, M(MOV), 2, mk_mem(RSP, -0x88, 8), mk_reg(RAX, 8));
+    assert(analyze_stack_frame(rz_ok, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c).stack_private == 0);
+
+    /* 7. Negative: red-zone leaf reloading tainted slot into RAX and returning it rejected. */
+    rz_ok[4] = mk_in(0x10, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RSP, -8, 8));
+    rz_ok[5] = mk_in(0x14, M(NOP), 0, none_op(), none_op());
+    assert(analyze_stack_frame(rz_ok, 7, NULL, 0, NULL, 0, 0, 0x00, 0x1c).stack_private == 0);
+}
+
+static void test_avx_aligned_spill_taint(void) {
+    /* 1. Positive: AVX-aligned FP frame spills tainted ptr to [rsp + 0x78] (strictly inside [0, 0x80)). */
+    TsoInsn avx_ok[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(PUSH), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x0c, M(PUSH), 1, mk_reg(R14, 8), none_op()),
+        mk_in(0x10, M(AND), 2, mk_reg(RSP, 8), mk_imm(-32, 1)),
+        mk_in(0x14, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x80, 4)),
+        mk_in(0x18, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, 0x20)),
+        mk_in(0x1c, M(MOV), 2, mk_mem(RSP, 0x78, 8), mk_reg(RAX, 8)),
+        mk_in(0x20, M(MOV), 2, mk_reg(RCX, 8), mk_mem(RSP, 0x78, 8)),
+        mk_in(0x24, M(MOV), 2, mk_mem(RCX, 0, 8), mk_reg(RDI, 8)),
+        mk_in(0x28, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x2c, M(LEA), 2, mk_reg(RSP, 8), mk_agen(RBP, -0x10)),
+        mk_in(0x30, M(POP), 1, mk_reg(R14, 8), none_op()),
+        mk_in(0x34, M(POP), 1, mk_reg(R15, 8), none_op()),
+        mk_in(0x38, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x3c, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo s1 = analyze_stack_frame(avx_ok, 16, NULL, 0, NULL, 0, 0, 0x00, 0x40);
+    assert(s1.stack_private == 1 && s1.fp_valid == 1 && s1.frame_depth == 0x80 && s1.leaf_lea_private == 1);
+
+    /* 2. Negative: spill into alignment padding [rsp + 0x80] rejected. */
+    avx_ok[7] = mk_in(0x1c, M(MOV), 2, mk_mem(RSP, 0x80, 8), mk_reg(RAX, 8));
+    avx_ok[8] = mk_in(0x20, M(MOV), 2, mk_reg(RCX, 8), mk_mem(RSP, 0x80, 8));
+    assert(analyze_stack_frame(avx_ok, 16, NULL, 0, NULL, 0, 0, 0x00, 0x40).stack_private == 0);
+
+    /* 3. Negative: read [rbp - 0x18] while a spill slot is tainted under saw_and_align == 1 rejected. */
+    avx_ok[7] = mk_in(0x1c, M(MOV), 2, mk_mem(RSP, 0x10, 8), mk_reg(RAX, 8));
+    avx_ok[8] = mk_in(0x20, M(MOV), 2, mk_reg(RDX, 8), mk_mem(RBP, -0x18, 8));
+    avx_ok[9] = mk_in(0x24, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4));
+    assert(analyze_stack_frame(avx_ok, 16, NULL, 0, NULL, 0, 0, 0x00, 0x40).stack_private == 0);
+
+    /* 4. Negative: write [rbp - 0x18] while a spill slot is tainted under saw_and_align == 1 rejected. */
+    avx_ok[8] = mk_in(0x20, M(MOV), 2, mk_mem(RBP, -0x18, 8), mk_reg(RDI, 8));
+    assert(analyze_stack_frame(avx_ok, 16, NULL, 0, NULL, 0, 0, 0x00, 0x40).stack_private == 0);
+}
+
+static void test_redzone_spill_with_call(void) {
+    /* 1. Negative: red-zone spill [rsp - 8] live across a returning CALL must be rejected. */
+    TsoInsn rz_call[] = {
+        mk_in(0x00, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, -0x20)),
+        mk_in(0x04, M(MOV), 2, mk_mem(RSP, -8, 8), mk_reg(RAX, 8)),
+        mk_in(0x08, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x0c, M(CALL), 1, mk_imm(0x1f4, 4), none_op()), /* 0x200 */
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame_ip(rz_call, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
+
+    /* 2. Negative: even if overwritten with untainted value before CALL, non-leaf cannot claim red-zone spill. */
+    TsoInsn rz_call_clr[] = {
+        mk_in(0x00, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, -0x20)),
+        mk_in(0x04, M(MOV), 2, mk_mem(RSP, -8, 8), mk_reg(RAX, 8)),
+        mk_in(0x08, M(MOV), 2, mk_mem(RSP, -8, 8), mk_reg(RDI, 8)),
+        mk_in(0x0c, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x10, M(CALL), 1, mk_imm(0x1f0, 4), none_op()), /* 0x200 */
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    assert(analyze_stack_frame_ip(rz_call_clr, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
+
+    /* 3. Positive: true leaf with identical red-zone spill and no CALL passes. */
+    TsoInsn rz_no_call[] = {
+        mk_in(0x00, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, -0x20)),
+        mk_in(0x04, M(MOV), 2, mk_mem(RSP, -8, 8), mk_reg(RAX, 8)),
+        mk_in(0x08, M(MOV), 2, mk_reg(RCX, 8), mk_mem(RSP, -8, 8)),
+        mk_in(0x0c, M(MOV), 2, mk_mem(RCX, 0, 8), mk_reg(RDI, 8)),
+        mk_in(0x10, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x14, M(RET), 0, none_op(), none_op()),
+    };
+    TsoStackInfo s = analyze_stack_frame(rz_no_call, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18);
+    assert(s.stack_private == 1 && s.is_leaf == 1 && s.leaf_lea_private == 1);
+}
+
 int main(void) {
     test_pure_fp_and_bounds();
     test_lea_and_rsp_escapes();
@@ -1721,6 +1852,9 @@ int main(void) {
     test_string_ops_taint();
     test_tail_call_taint();
     test_private_stack_spill_taint();
+    test_frameless_and_redzone_spill_taint();
+    test_avx_aligned_spill_taint();
+    test_redzone_spill_with_call();
     test_large_func_over_4096();
     puts("test_tso_stack: PASS");
     return 0;

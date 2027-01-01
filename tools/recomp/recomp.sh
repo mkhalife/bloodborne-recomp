@@ -138,7 +138,7 @@ for f in "$G"/new/recomp*.c; do
     obj=$obj_dir/$base.o
     if cmp -s "$f" "$old"; then
         rm -f "$f"
-        [[ -e $obj && $obj -nt $old ]] || changed+=("$base")
+        [[ -e $obj && $obj -nt $old && $obj -nt "$BBCPU/src/recomp/rc.h" && $obj -nt "$BBCPU/src/cpu/cpu.h" ]] || changed+=("$base")
         continue
     fi
     mv "$f" "$old"; changed+=("$base")

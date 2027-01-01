@@ -107,7 +107,7 @@ static uint32_t ro_base_mask;
 static uint64_t ro_base_off[16];
 enum { TSO_STACK_RSP = 1, TSO_STACK_PRIV = 2 };
 typedef struct {
-    uint64_t total, ro, ro_base_hits, ro_guard_hits, ro_jt_hits, stack, cs, ret, func, live;
+    uint64_t total, ro, ro_const, ro_base_hits, ro_guard_hits, ro_jt_hits, stack, cs, ret, func, live;
 } TsoMemStats;
 static TsoMemStats tso_mem;
 static void tso_count(uint64_t *bucket) {
@@ -474,11 +474,17 @@ static int is_redirect_site(uint64_t off, int *disp_at) {
 /* A rip-relative operand (or a hoisted intra-basic-block base pointer from a non-redirect RIP-rel
  * LEA) read from immutable .rodata: plain loads are enough. Not at a live redirect site, whose
  * target the runtime may move to writable memory. */
-static int rip_ro(uint64_t off, const BbInsn *in, const BbOp *op) {
+static int rip_ro_ex(uint64_t off, const BbInsn *in, const BbOp *op, int *is_const) {
+    if (is_const) *is_const = 0;
     if (op->segment) return 0;
-    if (op->base == 0xfe)
-        return !is_redirect_site(off, NULL) &&
-               is_ro_offset(off + in->length + (uint64_t)op->disp, op->size);
+    if (op->base == 0xfe) {
+        if (!is_redirect_site(off, NULL) &&
+            is_ro_offset(off + in->length + (uint64_t)op->disp, op->size)) {
+            if (is_const) *is_const = 1;
+            return 1;
+        }
+        return 0;
+    }
     if (!snippet_mode && tso_stack && has_stack_chk_guard_got &&
         op->base < 16 && op->index == 0xff && op->disp == 0 && op->size == 8 &&
         (guard_ptr_mask & (1u << op->base))) {
@@ -493,15 +499,21 @@ static int rip_ro(uint64_t off, const BbInsn *in, const BbOp *op) {
     if (!snippet_mode && op->base < 16 && op->index == 0xff && (ro_base_mask & (1u << op->base))) {
         if (is_ro_offset(ro_base_off[op->base] + (uint64_t)op->disp, op->size)) {
             ++tso_mem.ro_base_hits;
+            if (is_const && !is_redirect_site(off, NULL)) *is_const = 1;
             return 1;
         }
     }
     return 0;
 }
+static int rip_ro(uint64_t off, const BbInsn *in, const BbOp *op) {
+    return rip_ro_ex(off, in, op, NULL);
+}
 static const char *ld_op_fn(uint64_t off, const BbInsn *in, const BbOp *op, int stack) {
-    if (rip_ro(off, in, op)) {
+    int is_const = 0;
+    if (rip_ro_ex(off, in, op, &is_const)) {
         tso_count(&tso_mem.ro);
-        return (op->base == 0xfe && !is_redirect_site(off, NULL)) ? "rc_ld_ro_const" : "rc_ld_ro";
+        if (is_const) ++tso_mem.ro_const;
+        return is_const ? "rc_ld_ro_const" : "rc_ld_ro";
     }
     return ld_fn(stack, 0);
 }
@@ -512,10 +524,12 @@ static const char *vld_op_fn(uint64_t off, const BbInsn *in, const BbOp *op, int
         tso_count(&tso_mem.live);
         return use_v16 ? "rc_v16_ld_live" : "rc_vld_live";
     }
-    if (rip_ro(off, in, op)) {
+    int is_const = 0;
+    if (rip_ro_ex(off, in, op, &is_const)) {
         tso_count(&tso_mem.ro);
+        if (is_const) ++tso_mem.ro_const;
         if (use_v16)
-            return (op->base == 0xfe && !is_redirect_site(off, NULL)) ? "rc_v16_ld_ro_const" : "rc_v16_ld_ro";
+            return is_const ? "rc_v16_ld_ro_const" : "rc_v16_ld_ro";
         return "rc_vld_ro";
     }
     return vld_fn(0, stack);
@@ -1365,6 +1379,57 @@ static int translate_vector_v16(uint64_t off, const BbInsn *in) {
         const VOps o = vops1(in);
         if (!o.imm || !v16read(off, in, o.s2, &a)) return 0;
         if (!v16write(off, in, o.dst, str("rc_v16_pshufd(%s, %d)", a.s, (int)o.imm->disp & 0xff).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(PSHUFB): case M(VPSHUFB): {
+        if (vwidth(in) != 16) return 0;
+        const VOps o = vops3(in);
+        if (!v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
+        if (!v16write(off, in, o.dst, str("rc_v16_pshufb(%s, %s)", a.s, b.s).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(PALIGNR): case M(VPALIGNR): {
+        if (vwidth(in) != 16) return 0;
+        const VOps o = vops3(in);
+        if (!o.imm || !v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
+        if (!v16write(off, in, o.dst, str("rc_v16_palignr(%s, %s, %d)", a.s, b.s, (int)o.imm->disp & 0xff).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(PSRLD): case M(VPSRLD): case M(PSLLD): case M(VPSLLD): case M(PSRAD): case M(VPSRAD):
+    case M(PSLLDQ): case M(VPSLLDQ): case M(PSRLDQ): case M(VPSRLDQ): {
+        if (vwidth(in) != 16) return 0;
+        const BbOp *src = in->vex ? &in->op[1] : &in->op[0], *cnt = in->vex ? &in->op[2] : &in->op[1];
+        if (cnt->type != OP_IMM) return 0;
+        if (!v16read(off, in, src, &a)) return 0;
+        const char *fn = (m == M(PSRLD) || m == M(VPSRLD)) ? "rc_v16_psrld_imm"
+                       : (m == M(PSLLD) || m == M(VPSLLD)) ? "rc_v16_pslld_imm"
+                       : (m == M(PSRAD) || m == M(VPSRAD)) ? "rc_v16_psrad_imm"
+                       : (m == M(PSLLDQ) || m == M(VPSLLDQ)) ? "rc_v16_pslldq_imm"
+                       : "rc_v16_psrldq_imm";
+        if (!v16write(off, in, &in->op[0], str("%s(%s, %d)", fn, a.s, (int)cnt->disp & 0xff).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(CVTDQ2PS): case M(VCVTDQ2PS): case M(CVTTPS2DQ): case M(VCVTTPS2DQ): {
+        if (vwidth(in) != 16) return 0;
+        if (!v16read(off, in, &in->op[1], &a)) return 0;
+        const char *fn = (m == M(CVTDQ2PS) || m == M(VCVTDQ2PS)) ? "rc_v16_cvtdq2ps" : "rc_v16_cvttps2dq";
+        if (!v16write(off, in, &in->op[0], str("%s(%s)", fn, a.s).s, &s)) return 0;
+        emit("%s\n", s.s);
+        return 1;
+    }
+    case M(INSERTPS): case M(VINSERTPS): {
+        if (vwidth(in) != 16) return 0;
+        const VOps o = vops3(in);
+        if (!o.imm || !v16read(off, in, o.s1, &a) || !v16read(off, in, o.s2, &b)) return 0;
+        if (!v16write(off, in, o.dst,
+                      str("rc_v16_insertps(%s, %s, %d, %d)", a.s, b.s, (int)o.imm->disp & 0xff,
+                          o.s2->type == OP_MEM ? 1 : 0).s,
+                      &s))
+            return 0;
         emit("%s\n", s.s);
         return 1;
     }
@@ -4930,6 +4995,9 @@ int main(int argc, char **argv) {
             size_t pro_push_end;
             int frame_depth_ok;
             uint64_t frame_bottom;
+            uint64_t frame_depth;
+            int saw_and_align;
+            int is_leaf;
         } NeCand;
         NeCand *ne_cands = NULL;
         size_t ne_cand_count = 0, ne_cand_cap = 0;
@@ -5264,26 +5332,51 @@ int main(int argc, char **argv) {
                         }
                         break;
                     }
-                    int fdepth_ok_ne = (pro_depth_ne > 0 && !saw_and_ne);
+                    int fdepth_ok_ne = (pro_depth_ne > 0);
+                    int has_any_call_ne = 0, has_body_rsp_mod_ne = 0, has_bad_tail_ne = 0;
+                    int has_ind_jmp_ne = 0, has_dangerous_ne = 0;
                     uint8_t *in_tail_ne = calloc(count, 1);
                     for (size_t i = 0; i < count; ++i) {
+                        const BbInsn *in_i = &list[i].in;
                         const int td = tso_is_epilogue_tail_cs(list, count, i, NULL, 0,
                                                                targets, target_count, f.start, f.end,
                                                                fp_cand, cs_bytes);
                         const int ti = td || tso_is_epilogue_indirect_tail_at(list, count, i, targets, target_count);
                         in_tail_ne[i] = (uint8_t)ti;
+                        if (in_i->mnemonic == M(CALL)) has_any_call_ne = 1;
+                        if (tso_is_dangerous_insn(in_i)) has_dangerous_ne = 1;
+                        if (in_i->mnemonic == M(JMP) && in_i->count >= 1 && in_i->op[0].type != OP_IMM)
+                            has_ind_jmp_ne = 1;
+                        if (tso_is_out_of_func_jmp(list[i].off, in_i, f.start, f.end)) {
+                            if (!td) {
+                                has_bad_tail_ne = 1;
+                            } else {
+                                size_t ts = i;
+                                while (ts > 0 && in_tail_ne[ts - 1] &&
+                                       list[ts - 1].off + list[ts - 1].in.length == list[ts].off)
+                                    --ts;
+                                if (!tso_tail_restores_rsp(list, count, ts, i, fp_cand, saw_and_ne,
+                                                           pro_depth_ne, cs_bytes))
+                                    has_bad_tail_ne = 1;
+                            }
+                        }
                         int mod_rsp = 0, dummy_cs = 0;
-                        tso_check_insn_escape_ex(&list[i].in, fp_cand && i == 0, fp_cand && i == 1,
+                        tso_check_insn_escape_ex(in_i, fp_cand && i == 0, fp_cand && i == 1,
                                                  fp_cand, td, 0, i < pro_push_end, i >= pro_end_ne,
                                                  saw_and_ne, pro_depth_ne, cs_bytes, &mod_rsp, &dummy_cs, NULL);
-                        if (i >= pro_end_ne && mod_rsp && !td) fdepth_ok_ne = 0;
+                        if (i >= pro_end_ne && mod_rsp && !td) {
+                            fdepth_ok_ne = 0;
+                            has_body_rsp_mod_ne = 1;
+                        }
                     }
+                    const int is_leaf_ne = !has_any_call_ne && !has_body_rsp_mod_ne && !has_bad_tail_ne &&
+                                           !has_ind_jmp_ne && !has_dangerous_ne;
                     uint64_t *jt_copy = NULL;
                     if (jt_ok_cand) {
                         jt_copy = malloc(table_target_count * sizeof(*jt_copy));
                         memcpy(jt_copy, table_targets, table_target_count * sizeof(*jt_copy));
                     }
-                    const uint64_t fbottom_ne = (fp_cand && fdepth_ok_ne && pro_depth_ne >= 8) ? (pro_depth_ne - 8) : 0;
+                    const uint64_t fbottom_ne = (fp_cand && fdepth_ok_ne && !saw_and_ne && pro_depth_ne >= 8) ? (pro_depth_ne - 8) : 0;
                     if (ne_cand_count == ne_cand_cap) {
                         ne_cand_cap = ne_cand_cap ? ne_cand_cap * 2 : 4096;
                         ne_cands = realloc(ne_cands, ne_cand_cap * sizeof(*ne_cands));
@@ -5291,7 +5384,8 @@ int main(int argc, char **argv) {
                     ne_cands[ne_cand_count++] = (NeCand){
                         fi, list, count, noret, in_tail_ne,
                         jt_copy, jt_ok_cand ? table_target_count : 0, all_jt_bounds_verified,
-                        fp_cand, cs_bytes, pro_push_end, fdepth_ok_ne, fbottom_ne
+                        fp_cand, cs_bytes, pro_push_end, fdepth_ok_ne, fbottom_ne,
+                        fdepth_ok_ne ? pro_depth_ne : 0, saw_and_ne, is_leaf_ne
                     };
                     free(targets);
                     continue; /* keep list & noret for multi-round propagation */
@@ -5334,14 +5428,16 @@ int main(int argc, char **argv) {
                     if (mask == 0x3fu) continue;
                     for (int a = 0; a < 6; ++a) {
                         if (mask & (1u << a)) continue;
-                        if (tso_taint_non_escaping(nc->list, nc->count, nc->fp_candidate,
-                                                   nc->callee_saved_bytes, nc->pro_push_end,
-                                                   fn.offset, fn.offset + fn.size, nc->noret,
-                                                   nc->in_tail_arr, (uint16_t)(1u << ne_arg_regs[a]),
-                                                   bbrecomp_callee_noescape, NULL,
-                                                   0, nc->jt_targets, nc->jt_target_count,
-                                                   nc->all_jt_bounds_verified,
-                                                   nc->frame_depth_ok, nc->frame_bottom)) {
+                        if (tso_taint_non_escaping_ex(nc->list, nc->count, nc->fp_candidate,
+                                                      nc->callee_saved_bytes, nc->pro_push_end,
+                                                      fn.offset, fn.offset + fn.size, nc->noret,
+                                                      nc->in_tail_arr, (uint16_t)(1u << ne_arg_regs[a]),
+                                                      bbrecomp_callee_noescape, NULL,
+                                                      0, nc->jt_targets, nc->jt_target_count,
+                                                      nc->all_jt_bounds_verified,
+                                                      nc->frame_depth_ok, nc->frame_bottom,
+                                                      nc->frame_depth, nc->saw_and_align,
+                                                      nc->is_leaf)) {
                             mask |= (uint8_t)(1u << a);
                             any_new = 1;
                         }
@@ -5429,7 +5525,7 @@ int main(int argc, char **argv) {
            stats[2], stats[0], stats[2] ? 100.0 * (double)stats[0] / (double)stats[2] : 0.0, files,
            tables_decoded, (unsigned long long)epilogue_ind_tails, jumps_left,
            (unsigned long long)ret_blocks_cloned);
-    printf("generated plain accesses (%s): %" PRIu64 "/%" PRIu64 " (%.2f%%) — stack %" PRIu64 " (%.2f%%), cs %" PRIu64 " (%.2f%%), ret %" PRIu64 " (%.2f%%), ro %" PRIu64 " (%.2f%%, hoisted %" PRIu64 ", guard %" PRIu64 ", jt %" PRIu64 "), func %" PRIu64 " (%.2f%%), live %" PRIu64 "; vec barrier coalesced %" PRIu64 ", vst_st %" PRIu64 "\n",
+    printf("generated plain accesses (%s): %" PRIu64 "/%" PRIu64 " (%.2f%%) — stack %" PRIu64 " (%.2f%%), cs %" PRIu64 " (%.2f%%), ret %" PRIu64 " (%.2f%%), ro %" PRIu64 " (%.2f%%, ro_const %" PRIu64 ", hoisted %" PRIu64 ", guard %" PRIu64 ", jt %" PRIu64 "), func %" PRIu64 " (%.2f%%), live %" PRIu64 "; vec barrier coalesced %" PRIu64 ", vst_st %" PRIu64 "\n",
            tso_sync ? "sync" : (tso_stack ? "stack" : "strict"),
            tso_relaxed, tso_mem.total,
            tso_mem.total ? 100.0 * (double)tso_relaxed / (double)tso_mem.total : 0.0,
@@ -5437,7 +5533,7 @@ int main(int argc, char **argv) {
            tso_mem.cs, tso_mem.total ? 100.0 * (double)tso_mem.cs / (double)tso_mem.total : 0.0,
            tso_mem.ret, tso_mem.total ? 100.0 * (double)tso_mem.ret / (double)tso_mem.total : 0.0,
            tso_mem.ro, tso_mem.total ? 100.0 * (double)tso_mem.ro / (double)tso_mem.total : 0.0,
-           tso_mem.ro_base_hits, tso_mem.ro_guard_hits, tso_mem.ro_jt_hits,
+           tso_mem.ro_const, tso_mem.ro_base_hits, tso_mem.ro_guard_hits, tso_mem.ro_jt_hits,
            tso_mem.func, tso_mem.total ? 100.0 * (double)tso_mem.func / (double)tso_mem.total : 0.0,
            tso_mem.live, vld_vst_coalesced, (unsigned long long)vst_st_downgraded);
     free(cs_verified);

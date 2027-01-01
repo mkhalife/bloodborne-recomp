@@ -281,52 +281,58 @@ static inline int tso_is_gpr_tainted(uint16_t taint, const BbOp *op) {
 enum { TSO_CALLEE_RET_ARG0 = 1u << 6 };
 typedef uint8_t (*TsoCalleeNoEscapeFn)(uint64_t target, void *ctx);
 
-static inline int tso_slot_find(const uint64_t *slot_disps, int slot_count, uint64_t d) {
+static inline int tso_slot_find(const int64_t *slot_offs, int slot_count, int64_t off) {
     for (int s = 0; s < slot_count; ++s)
-        if (slot_disps[s] == d) return s;
+        if (slot_offs[s] == off) return s;
     return -1;
 }
 
-static inline int tso_slot_find_or_add(uint64_t *slot_disps, int *slot_count, uint64_t d) {
-    const int idx = tso_slot_find(slot_disps, *slot_count, d);
+static inline int tso_slot_find_or_add(int64_t *slot_offs, int *slot_count, int64_t off) {
+    const int idx = tso_slot_find(slot_offs, *slot_count, off);
     if (idx >= 0) return idx;
     if (*slot_count >= 64) return -1;
     const int nidx = (*slot_count)++;
-    slot_disps[nidx] = d;
+    slot_offs[nidx] = off;
     return nidx;
 }
 
-/* Convert a clean [rbp - d] or [rsp + k] memory operand into a [rbp - lo_d, rbp - hi_d) interval
- * where lo_d is the smallest distance below RBP (highest byte address + 1 - size, i.e., range
- * of distances below RBP is [lo_d, hi_d) with byte at rbp - hi_d .. rbp - lo_d - 1).
- * Actually store byte offsets relative to RBP as signed [start_off, end_off) where rbp - 8 is
- * [-8, 0). Returns 1 if exact RBP/RSP-relative interval determined, 0 otherwise. */
-static inline int tso_mem_rbp_range(const BbOp *op, int fp_candidate, int spill_ok,
-                                    uint64_t frame_bottom, int64_t *out_lo, int64_t *out_hi) {
+/* Convert a clean memory operand into a signed [start_off, end_off) interval in the active
+ * spill-slot coordinate space (RBP-relative when use_rbp_slots; RSP-relative when use_rsp_slots).
+ * Returns 1 if exact interval determined, 0 otherwise (including RBP-relative operands when
+ * use_rsp_slots is active, so AVX-aligned RBP/RSP bases are never conflated). */
+static inline int tso_mem_slot_range(const BbOp *op, int use_rbp_slots, int use_rsp_slots,
+                                     uint64_t frame_bottom, int64_t *out_lo, int64_t *out_hi) {
     if (op->type != OP_MEM || op->segment || op->index != 0xff || op->size == 0) return 0;
-    if (fp_candidate && op->base == RBP) {
-        if (op->disp < -0x1000000 || op->disp > 0x1000000) return 0;
+    if (op->disp < -0x1000000 || op->disp > 0x1000000) return 0;
+    if (use_rbp_slots) {
+        if (op->base == RBP) {
+            *out_lo = op->disp;
+            *out_hi = op->disp + (int64_t)op->size;
+            return 1;
+        }
+        if (op->base == RSP) {
+            const int64_t rbp_off = -(int64_t)frame_bottom + op->disp;
+            *out_lo = rbp_off;
+            *out_hi = rbp_off + (int64_t)op->size;
+            return 1;
+        }
+        return 0;
+    }
+    if (use_rsp_slots && op->base == RSP) {
         *out_lo = op->disp;
         *out_hi = op->disp + (int64_t)op->size;
-        return 1;
-    }
-    if (spill_ok && op->base == RSP) {
-        if (op->disp < -0x1000000 || op->disp > 0x1000000) return 0;
-        const int64_t rbp_off = -(int64_t)frame_bottom + op->disp;
-        *out_lo = rbp_off;
-        *out_hi = rbp_off + (int64_t)op->size;
         return 1;
     }
     return 0;
 }
 
 static inline int tso_range_overlaps_tainted_slot(int64_t lo, int64_t hi, uint64_t slot_t,
-                                                  const uint64_t *slot_disps, int slot_count) {
+                                                  const int64_t *slot_offs, int slot_count) {
     while (slot_t) {
         const int s = __builtin_ctzll(slot_t);
         slot_t &= slot_t - 1;
         if (s >= slot_count) continue;
-        const int64_t s_lo = -(int64_t)slot_disps[s];
+        const int64_t s_lo = slot_offs[s];
         const int64_t s_hi = s_lo + 8;
         if (lo < s_hi && hi > s_lo) return 1;
     }
@@ -342,20 +348,28 @@ static inline int tso_range_overlaps_tainted_slot(int64_t lo, int64_t hi, uint64
  *   - direct/indirect epilogue tail calls under the same non-escape rules.
  * Verified switch jump tables propagate taint into `jt_targets[]` when `!computed_jump &&
  * all_jt_bounds_verified && jt_target_count > 0`.
- * When `fp_candidate && frame_depth_ok && frame_bottom > 0`, tracks up to 64 distinct 8B-aligned
- * `[rbp - d]` spill slots (strictly inside the frame and above callee-saved pushes).
+ * Tracks up to 64 distinct 8B-aligned spill slots in a single mutually exclusive base:
+ *   - standard FP (`fp_candidate && !saw_and_align && frame_depth_ok && frame_bottom > 0`):
+ *     `[rbp - d]` strictly inside `(callee_saved_bytes, frame_bottom]`;
+ *   - AVX-aligned FP (`fp_candidate && saw_and_align && frame_depth_ok && frame_depth >= 8`):
+ *     `[rsp + d]` strictly inside `[0, frame_depth)` (never touching alignment padding),
+ *     rejecting any `[rbp - d]` memory read/write while a spill slot is tainted;
+ *   - frameless (`!fp_candidate`):
+ *     `[rsp + d]` strictly inside `[0, frame_depth - callee_saved_bytes)` when
+ *     `frame_depth_ok && !saw_and_align`, or red-zone `[-128, -8]` when `is_leaf`.
  * `init_taint` seeds extra incoming tainted GPR bits at entry (0 when checking stack-pointer
  * privacy; (1u << arg_reg) when computing parameter non-escape summaries).
  * Returns 1 iff provably non-escaping. */
-static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
-                                         int fp_candidate, uint64_t callee_saved_bytes,
-                                         size_t pro_push_end, uint64_t fn_start,
-                                         uint64_t fn_end, const uint8_t *is_noret_call,
-                                         const uint8_t *in_tail_arr, uint16_t init_taint,
-                                         TsoCalleeNoEscapeFn callee_noescape, void *callee_ctx,
-                                         int computed_jump, const uint64_t *jt_targets,
-                                         size_t jt_target_count, int all_jt_bounds_verified,
-                                         int frame_depth_ok, uint64_t frame_bottom) {
+static inline int tso_taint_non_escaping_ex(const TsoInsn *list, size_t count,
+                                            int fp_candidate, uint64_t callee_saved_bytes,
+                                            size_t pro_push_end, uint64_t fn_start,
+                                            uint64_t fn_end, const uint8_t *is_noret_call,
+                                            const uint8_t *in_tail_arr, uint16_t init_taint,
+                                            TsoCalleeNoEscapeFn callee_noescape, void *callee_ctx,
+                                            int computed_jump, const uint64_t *jt_targets,
+                                            size_t jt_target_count, int all_jt_bounds_verified,
+                                            int frame_depth_ok, uint64_t frame_bottom,
+                                            uint64_t frame_depth, int saw_and_align, int is_leaf) {
     if (!list || count == 0 || count > 16384) return 0;
     static const int arg_regs[6] = { RDI, RSI, RDX, RCX, R8, R9 };
     const uint16_t caller_saved_mask = (uint16_t)((1u << RAX) | (1u << RCX) | (1u << RDX) |
@@ -365,7 +379,16 @@ static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
                                                      (1u << RCX) | (1u << R8) | (1u << R9) |
                                                      (1u << RAX) | (1u << R10));
     const uint16_t base_taint = (uint16_t)((1u << RSP) | (fp_candidate ? (1u << RBP) : 0));
-    const int spill_ok = fp_candidate && frame_depth_ok && frame_bottom > 0;
+    const int use_rbp_slots = fp_candidate && !saw_and_align && frame_depth_ok && frame_bottom > 0;
+    const int rsp_spill_frame =
+        (fp_candidate && saw_and_align && frame_depth_ok && frame_depth >= 8) ||
+        (!fp_candidate && !saw_and_align && frame_depth_ok && frame_depth > callee_saved_bytes);
+    const int rsp_spill_redzone = !fp_candidate && is_leaf;
+    const int use_rsp_slots = rsp_spill_frame || rsp_spill_redzone;
+    const int spill_ok = use_rbp_slots || use_rsp_slots;
+    const uint64_t rsp_limit = fp_candidate
+                                   ? frame_depth
+                                   : (frame_depth > callee_saved_bytes ? frame_depth - callee_saved_bytes : 0);
 
     uint16_t stack_taint[512];
     uint64_t stack_slot_taint[512];
@@ -391,7 +414,7 @@ static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
         memset(reachable, 0, count * sizeof(uint8_t));
     }
 
-    uint64_t slot_disps[64];
+    int64_t slot_offs[64];
     int slot_count = 0;
     int result = 0;
 
@@ -461,8 +484,8 @@ static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
                     if (tso_is_gpr_tainted(T, &in->op[0])) goto done;
                     if (st != 0 && in->op[0].type == OP_MEM) {
                         int64_t lo = 0, hi = 0;
-                        if (tso_mem_rbp_range(&in->op[0], fp_candidate, spill_ok, frame_bottom, &lo, &hi)) {
-                            if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_disps, slot_count)) goto done;
+                        if (tso_mem_slot_range(&in->op[0], use_rbp_slots, use_rsp_slots, frame_bottom, &lo, &hi)) {
+                            if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_offs, slot_count)) goto done;
                         } else if ((in->op[0].base < 16 && ((T >> in->op[0].base) & 1u)) ||
                                    (in->op[0].index < 16 && ((T >> in->op[0].index) & 1u))) {
                             goto done;
@@ -546,6 +569,24 @@ static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
                 continue;
             }
 
+            /* Never mix RBP- and RSP-relative bases while a spill slot is tainted under stack alignment. */
+            if (saw_and_align && st != 0) {
+                for (int k = 0; k < in->count && k < 5; ++k) {
+                    const BbOp *op = &in->op[k];
+                    if (op->type == OP_MEM && (op->base == RBP || op->index == RBP))
+                        goto done;
+                }
+            }
+            /* RSP-relative spill offsets are invalid if RSP moves outside the verified epilogue tail while a slot is tainted. */
+            if (use_rsp_slots && st != 0 && !in_tail) {
+                if (m == M(PUSH) || m == M(POP) || m == M(LEAVE) ||
+                    (in->count >= 1 && in->op[0].type == OP_REG &&
+                     in->op[0].kind == RK_GPR && in->op[0].reg == RSP &&
+                     m != M(CMP) && m != M(TEST) && m != M(BT))) {
+                    goto done;
+                }
+            }
+
             /* Check whether any source memory operand overlaps a tainted private spill slot. */
             int mem_read_tainted = 0;
             if (st != 0) {
@@ -558,8 +599,8 @@ static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
                     const BbOp *op = &in->op[k];
                     if (op->type != OP_MEM) continue;
                     int64_t lo = 0, hi = 0;
-                    if (tso_mem_rbp_range(op, fp_candidate, spill_ok, frame_bottom, &lo, &hi)) {
-                        if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_disps, slot_count))
+                    if (tso_mem_slot_range(op, use_rbp_slots, use_rsp_slots, frame_bottom, &lo, &hi)) {
+                        if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_offs, slot_count))
                             mem_read_tainted = 1;
                     } else if ((op->base < 16 && ((T >> op->base) & 1u)) ||
                                (op->index < 16 && ((T >> op->index) & 1u))) {
@@ -568,7 +609,7 @@ static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
                 }
             }
 
-            /* Reject storing any tainted value to memory (except tracked 8B [rbp - d] spill slots)
+            /* Reject storing any tainted value to memory (except tracked 8B spill slots)
              * or moving a tainted value into a vector register. */
             if (m == M(PUSH)) {
                 if (mem_read_tainted) goto done;
@@ -580,8 +621,8 @@ static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
                     if (tso_is_gpr_tainted(T, &in->op[1])) goto done;
                     if (st != 0) {
                         int64_t lo = 0, hi = 0;
-                        if (tso_mem_rbp_range(&in->op[0], fp_candidate, spill_ok, frame_bottom, &lo, &hi)) {
-                            if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_disps, slot_count)) goto done;
+                        if (tso_mem_slot_range(&in->op[0], use_rbp_slots, use_rsp_slots, frame_bottom, &lo, &hi)) {
+                            if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_offs, slot_count)) goto done;
                         } else if ((in->op[0].base < 16 && ((T >> in->op[0].base) & 1u)) ||
                                    (in->op[0].index < 16 && ((T >> in->op[0].index) & 1u))) goto done;
                     }
@@ -590,8 +631,8 @@ static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
                     if (tso_is_gpr_tainted(T, &in->op[0])) goto done;
                     if (st != 0) {
                         int64_t lo = 0, hi = 0;
-                        if (tso_mem_rbp_range(&in->op[1], fp_candidate, spill_ok, frame_bottom, &lo, &hi)) {
-                            if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_disps, slot_count)) goto done;
+                        if (tso_mem_slot_range(&in->op[1], use_rbp_slots, use_rsp_slots, frame_bottom, &lo, &hi)) {
+                            if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_offs, slot_count)) goto done;
                         } else if ((in->op[1].base < 16 && ((T >> in->op[1].base) & 1u)) ||
                                    (in->op[1].index < 16 && ((T >> in->op[1].index) & 1u))) goto done;
                     }
@@ -601,8 +642,8 @@ static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
                     if ((T & (1u << RAX)) || tso_is_gpr_tainted(T, &in->op[1])) goto done;
                     if (st != 0) {
                         int64_t lo = 0, hi = 0;
-                        if (tso_mem_rbp_range(&in->op[0], fp_candidate, spill_ok, frame_bottom, &lo, &hi)) {
-                            if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_disps, slot_count)) goto done;
+                        if (tso_mem_slot_range(&in->op[0], use_rbp_slots, use_rsp_slots, frame_bottom, &lo, &hi)) {
+                            if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_offs, slot_count)) goto done;
                         } else if ((in->op[0].base < 16 && ((T >> in->op[0].base) & 1u)) ||
                                    (in->op[0].index < 16 && ((T >> in->op[0].index) & 1u))) goto done;
                     }
@@ -611,8 +652,8 @@ static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
                 if ((T & ((1u << RAX) | (1u << RBX) | (1u << RCX) | (1u << RDX))) != 0) goto done;
                 if (st != 0 && in->count >= 1 && in->op[0].type == OP_MEM) {
                     int64_t lo = 0, hi = 0;
-                    if (tso_mem_rbp_range(&in->op[0], fp_candidate, spill_ok, frame_bottom, &lo, &hi)) {
-                        if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_disps, slot_count)) goto done;
+                    if (tso_mem_slot_range(&in->op[0], use_rbp_slots, use_rsp_slots, frame_bottom, &lo, &hi)) {
+                        if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_offs, slot_count)) goto done;
                     } else if ((in->op[0].base < 16 && ((T >> in->op[0].base) & 1u)) ||
                                (in->op[0].index < 16 && ((T >> in->op[0].index) & 1u))) goto done;
                 }
@@ -621,8 +662,8 @@ static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
                     if (tso_is_gpr_tainted(T, &in->op[1])) goto done;
                     if (st != 0) {
                         int64_t lo = 0, hi = 0;
-                        if (tso_mem_rbp_range(&in->op[0], fp_candidate, spill_ok, frame_bottom, &lo, &hi)) {
-                            if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_disps, slot_count)) goto done;
+                        if (tso_mem_slot_range(&in->op[0], use_rbp_slots, use_rsp_slots, frame_bottom, &lo, &hi)) {
+                            if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_offs, slot_count)) goto done;
                         } else if ((in->op[0].base < 16 && ((T >> in->op[0].base) & 1u)) ||
                                    (in->op[0].index < 16 && ((T >> in->op[0].index) & 1u))) goto done;
                     }
@@ -634,29 +675,41 @@ static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
                 int val_tainted = 0;
                 for (int k = 1; k < in->count && k < 5; ++k)
                     if (tso_is_gpr_tainted(T, &in->op[k])) val_tainted = 1;
-                const int is_exact_rbp_slot =
-                    spill_ok && !in_tail && m == M(MOV) && dst->size == 8 &&
-                    !dst->segment && dst->base == RBP && dst->index == 0xff &&
-                    dst->disp < 0 && ((-dst->disp) & 7) == 0 &&
-                    (uint64_t)(-dst->disp) > callee_saved_bytes &&
-                    (uint64_t)(-dst->disp) <= frame_bottom;
-                if (is_exact_rbp_slot) {
-                    const uint64_t d = (uint64_t)(-dst->disp);
+                int is_exact_spill_slot = 0;
+                int64_t exact_slot_off = 0;
+                if (spill_ok && !in_tail && m == M(MOV) && dst->size == 8 &&
+                    !dst->segment && dst->index == 0xff && (dst->disp & 7) == 0) {
+                    if (use_rbp_slots && dst->base == RBP && dst->disp < 0 &&
+                        (uint64_t)(-dst->disp) > callee_saved_bytes &&
+                        (uint64_t)(-dst->disp) <= frame_bottom) {
+                        is_exact_spill_slot = 1;
+                        exact_slot_off = dst->disp;
+                    } else if (use_rsp_slots && !in_pro_push && dst->base == RSP) {
+                        const int64_t d = dst->disp;
+                        if ((rsp_spill_frame && d >= 0 && (uint64_t)d < rsp_limit &&
+                             (uint64_t)d + 8 <= rsp_limit) ||
+                            (rsp_spill_redzone && d >= -128 && d < 0 && d + 8 <= 0)) {
+                            is_exact_spill_slot = 1;
+                            exact_slot_off = d;
+                        }
+                    }
+                }
+                if (is_exact_spill_slot) {
                     if (val_tainted) {
-                        const int sidx = tso_slot_find_or_add(slot_disps, &slot_count, d);
+                        const int sidx = tso_slot_find_or_add(slot_offs, &slot_count, exact_slot_off);
                         if (sidx < 0) goto done;
                         st |= (UINT64_C(1) << sidx);
                     } else if (st != 0) {
-                        const int sidx = tso_slot_find(slot_disps, slot_count, d);
+                        const int sidx = tso_slot_find(slot_offs, slot_count, exact_slot_off);
                         if (sidx >= 0) st &= ~(UINT64_C(1) << sidx);
                     }
                 } else {
                     if (val_tainted) goto done;
-                    if (st != 0 && dst->base == RSP) {
+                    if (st != 0 && (dst->base == RSP || (use_rsp_slots && fp_candidate && dst->base == RBP))) {
                         int64_t lo = 0, hi = 0;
-                        if (!tso_mem_rbp_range(dst, fp_candidate, spill_ok, frame_bottom, &lo, &hi))
+                        if (!tso_mem_slot_range(dst, use_rbp_slots, use_rsp_slots, frame_bottom, &lo, &hi))
                             goto done;
-                        if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_disps, slot_count))
+                        if (tso_range_overlaps_tainted_slot(lo, hi, st, slot_offs, slot_count))
                             goto done;
                     }
                 }
@@ -844,14 +897,30 @@ done:
     return result;
 }
 
+static inline int tso_taint_non_escaping(const TsoInsn *list, size_t count,
+                                         int fp_candidate, uint64_t callee_saved_bytes,
+                                         size_t pro_push_end, uint64_t fn_start,
+                                         uint64_t fn_end, const uint8_t *is_noret_call,
+                                         const uint8_t *in_tail_arr, uint16_t init_taint,
+                                         TsoCalleeNoEscapeFn callee_noescape, void *callee_ctx,
+                                         int computed_jump, const uint64_t *jt_targets,
+                                         size_t jt_target_count, int all_jt_bounds_verified,
+                                         int frame_depth_ok, uint64_t frame_bottom) {
+    return tso_taint_non_escaping_ex(list, count, fp_candidate, callee_saved_bytes, pro_push_end,
+                                     fn_start, fn_end, is_noret_call, in_tail_arr, init_taint,
+                                     callee_noescape, callee_ctx, computed_jump, jt_targets,
+                                     jt_target_count, all_jt_bounds_verified, frame_depth_ok,
+                                     frame_bottom, 0, 0, 0);
+}
+
 static inline int tso_leaf_taint_non_escaping(const TsoInsn *list, size_t count,
                                               int fp_candidate, uint64_t callee_saved_bytes,
                                               size_t pro_push_end, uint64_t fn_start,
                                               uint64_t fn_end, const uint8_t *is_noret_call,
                                               const uint8_t *in_tail_arr) {
-    return tso_taint_non_escaping(list, count, fp_candidate, callee_saved_bytes, pro_push_end,
-                                  fn_start, fn_end, is_noret_call, in_tail_arr, 0, NULL, NULL,
-                                  0, NULL, 0, 0, 0, 0);
+    return tso_taint_non_escaping_ex(list, count, fp_candidate, callee_saved_bytes, pro_push_end,
+                                     fn_start, fn_end, is_noret_call, in_tail_arr, 0, NULL, NULL,
+                                     0, NULL, 0, 0, 0, 0, 0, 0, 0);
 }
 
 /* Checks a single instruction for stack-pointer escapes, invalidating RSP/RBP privacy rules.
@@ -1203,18 +1272,22 @@ static inline TsoStackInfo analyze_stack_frame_ip(const TsoInsn *list, size_t co
 
     if (cs_used_rsp_agen && !frame_depth_ok) cs_ok = 0;
 
+    const int is_leaf_cand = !has_any_call && !has_body_rsp_mod && !has_bad_tail &&
+                             !has_ind_jmp && !has_dangerous && !computed_jump;
     int leaf_lea_priv = 0;
     if (full_ok && soft_escape && !has_interp && !computed_jump && patch_count == 0 &&
         !has_unverified_ind_jmp && !has_hard_dangerous && in_tail_arr) {
         const uint64_t frame_bottom = (fp_candidate && frame_depth_ok && !saw_and_align && pro_depth >= 8)
                                           ? (pro_depth - 8)
                                           : 0;
-        if (tso_taint_non_escaping(list, count, fp_candidate, callee_saved_bytes,
-                                   pro_push_end, fn_start, fn_end, is_noret_call,
-                                   in_tail_arr, 0, callee_noescape, callee_ctx,
-                                   computed_jump, jt_targets, jt_target_count,
-                                   all_jt_bounds_verified,
-                                   frame_depth_ok && !saw_and_align, frame_bottom)) {
+        if (tso_taint_non_escaping_ex(list, count, fp_candidate, callee_saved_bytes,
+                                      pro_push_end, fn_start, fn_end, is_noret_call,
+                                      in_tail_arr, 0, callee_noescape, callee_ctx,
+                                      computed_jump, jt_targets, jt_target_count,
+                                      all_jt_bounds_verified,
+                                      frame_depth_ok, frame_bottom,
+                                      frame_depth_ok ? pro_depth : 0,
+                                      saw_and_align, is_leaf_cand)) {
             leaf_lea_priv = 1;
         }
     }
