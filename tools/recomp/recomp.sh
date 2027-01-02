@@ -90,6 +90,21 @@ for f in "$G"/recomp*.c; do [[ -e $f ]] && [[ ! -e $G/new/$(basename "$f") ]] &&
 # files never mix across incremental runs.
 pgo_cflags=()
 pgo_ldflags=()
+mac_cpu_cflags=()
+if [[ $(uname -s) == Darwin && ${BB_ARCH:-$(uname -m)} == arm64 ]]; then
+    mac_cpu=${BB_MAC_CPU-}
+    if [[ -z $mac_cpu ]]; then
+        lrcpc2=$(sysctl -n hw.optional.arm.FEAT_LRCPC2 2>/dev/null || echo 0)
+        sme=$(sysctl -n hw.optional.arm.FEAT_SME 2>/dev/null || echo 0)
+        brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)
+        if [[ $lrcpc2 == 1 && ( $sme == 1 || $brand =~ ^Apple\ M([2-9]|[1-9][0-9]) ) ]]; then
+            mac_cpu=apple-m2
+        fi
+    fi
+    if [[ -n $mac_cpu && $mac_cpu != none ]]; then
+        mac_cpu_cflags+=(-mcpu="$mac_cpu")
+    fi
+fi
 obj_dir=$G
 pgo_clang_ver=$(clang "${arch[@]+"${arch[@]}"}" --version | head -n 1)
 if [[ $pgo_mode == generate ]]; then
@@ -105,13 +120,13 @@ if [[ $pgo_mode == generate ]]; then
         pgo_cflags+=(-fprofile-generate)
         pgo_ldflags+=(-fprofile-generate)
     fi
-    stamp="generate|O=${OPT:-2}|arch=${arch[*]-}|cc=$pgo_clang_ver|dir=$pgo_dir|counter-promotion=0"
+    stamp="generate|O=${OPT:-2}|arch=${arch[*]-}|cpu=${mac_cpu_cflags[*]-}|cc=$pgo_clang_ver|dir=$pgo_dir|counter-promotion=0"
 elif [[ $pgo_mode == use ]]; then
     obj_dir=out/recomp/obj-pgo-use
     mkdir -p "$obj_dir"
     pgo_cflags+=(-fprofile-use="$pgo_data" -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin)
     pgo_sha=$(shasum -a 256 "$pgo_data" | awk '{print $1}')
-    stamp="use|O=${OPT:-2}|arch=${arch[*]-}|cc=$pgo_clang_ver|sha=$pgo_sha"
+    stamp="use|O=${OPT:-2}|arch=${arch[*]-}|cpu=${mac_cpu_cflags[*]-}|cc=$pgo_clang_ver|sha=$pgo_sha"
 fi
 if [[ -n $pgo_mode ]]; then
     if [[ ! -f $obj_dir/.pgo_stamp || $(cat "$obj_dir/.pgo_stamp") != "$stamp" ]]; then
@@ -146,7 +161,7 @@ done
 echo "${#changed[@]} files to compile"
 # Floating point as on x86: no fused multiply-add.
 if (( ${#changed[@]} > 0 )); then
-    printf '%s\n' "${changed[@]}" | xargs -P "$jobs" -I{} clang "${arch[@]+"${arch[@]}"}" -O${OPT:-2} -g -std=gnu11 \
+    printf '%s\n' "${changed[@]}" | xargs -P "$jobs" -I{} clang "${arch[@]+"${arch[@]}"}" "${mac_cpu_cflags[@]+"${mac_cpu_cflags[@]}"}" -O${OPT:-2} -g -std=gnu11 \
         -Wall -Wno-unused-label -Wno-unused-variable -ffp-contract=off -fno-strict-aliasing -fno-stack-protector -fvisibility=hidden \
         "${pgo_cflags[@]+"${pgo_cflags[@]}"}" -I"$D/include" -I"$BBCPU/src" -c "$G/{}" -o "$obj_dir/{}.o" || true
     for base in "${changed[@]}"; do

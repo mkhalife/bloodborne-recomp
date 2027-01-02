@@ -61,8 +61,11 @@ static uint64_t spill_band_funcs, canary_slot_funcs;
 static uint8_t *cs_verified;
 static uint8_t *no_vec_verified;
 static uint8_t *param_noescape;
+static uint32_t *callee_max_stack_arg_bytes;
+static uint64_t stack_arg_zero_fns;
 static int bbrecomp_has_cs_verified(uint64_t t);
 static int bbrecomp_has_no_vec_verified(uint64_t t);
+static uint32_t bbrecomp_callee_stack_args(uint64_t target, void *ctx);
 static int is_jt_ro_load(uint64_t off) {
     for (size_t i = 0; i < jt_ro_load_count; ++i)
         if (jt_ro_loads[i] == off) return 1;
@@ -713,6 +716,7 @@ static int is_recompiled(uint64_t t) {
 
 typedef enum {
     DI_NONE, DI_LDIV, DI_TSC, DI_WCSLEN, DI_WMEMCMP, DI_WCSCMP, DI_WCSCHR, DI_WCSRCHR,
+    DI_PTHREAD_SELF, DI_CXA_GUARD_ACQUIRE,
     DI_I0_U8, DI_I0_U64, DI_I1_I32, DI_I1_U64, DI_I2_I32, DI_I2_U64, DI_I3_I32, DI_I3_U64,
     DI_F1, DI_F2, DI_FSIN, DI_FLOG, DI_MODFF, DI_D1, DI_D2, DI_MODF,
     DI_GNM_POP, DI_GNM_PS, DI_GNM_VS
@@ -728,8 +732,9 @@ static DirectImportKind direct_import_kind(const char *name) {
     if (!strcmp(name, "wcschr")) return DI_WCSCHR;
     if (!strcmp(name, "wcsrchr")) return DI_WCSRCHR;
     if (!strcmp(name, "sceGnmIsUserPaEnabled")) return DI_I0_U8;
-    if (!strcmp(name, "pthread_self") || !strcmp(name, "scePthreadSelf") ||
-        !strcmp(name, "_Getpctype") || !strcmp(name, "_Getptolower") || !strcmp(name, "_Getptoupper")) return DI_I0_U64;
+    if (!strcmp(name, "pthread_self") || !strcmp(name, "scePthreadSelf")) return DI_PTHREAD_SELF;
+    if (!strcmp(name, "__cxa_guard_acquire")) return DI_CXA_GUARD_ACQUIRE;
+    if (!strcmp(name, "_Getpctype") || !strcmp(name, "_Getptolower") || !strcmp(name, "_Getptoupper")) return DI_I0_U64;
     if (!strcmp(name, "pthread_mutex_lock") || !strcmp(name, "pthread_mutex_unlock") ||
         !strcmp(name, "pthread_mutex_trylock") ||
         !strcmp(name, "scePthreadMutexLock") || !strcmp(name, "scePthreadMutexUnlock") ||
@@ -772,6 +777,12 @@ static void emit_direct_import_body(DirectImportKind di) {
     case DI_WCSCMP:  emit("r[RAX] = (uint32_t)rc_wcscmp(r[RDI], r[RSI]);"); break;
     case DI_WCSCHR:  emit("r[RAX] = rc_wcschr(r[RDI], (uint32_t)r[RSI]);"); break;
     case DI_WCSRCHR: emit("r[RAX] = rc_wcsrchr(r[RDI], (uint32_t)r[RSI]);"); break;
+    case DI_PTHREAD_SELF:
+        emit("if (__builtin_expect(c->tcb != 0, 1)) r[RAX] = ((const uint64_t *)(uintptr_t)c->tcb)[2]; else r[RAX] = ((uint64_t (*)(void))(uintptr_t)fp)();");
+        break;
+    case DI_CXA_GUARD_ACQUIRE:
+        emit("if (__builtin_expect((__atomic_load_n((const uint64_t *)(uintptr_t)r[RDI], __ATOMIC_ACQUIRE) & 1u) != 0, 1)) r[RAX] = 0; else r[RAX] = (uint32_t)((int32_t (*)(uint64_t))(uintptr_t)fp)(r[RDI]);");
+        break;
     case DI_I0_U8:   emit("r[RAX] = (uint32_t)((uint8_t (*)(void))(uintptr_t)fp)();"); break;
     case DI_I0_U64:  emit("r[RAX] = ((uint64_t (*)(void))(uintptr_t)fp)();"); break;
     case DI_I1_I32:  emit("r[RAX] = (uint32_t)((int32_t (*)(uint64_t))(uintptr_t)fp)(r[RDI]);"); break;
@@ -934,6 +945,9 @@ static int translate(Range f, uint64_t off, const BbInsn *in, uint64_t *stats) {
         return 1;
     case M(MFENCE):
         emit("__atomic_thread_fence(__ATOMIC_SEQ_CST);\n");
+        return 1;
+    case M(UD2): case M(HLT):
+        emit("{ " SPILL " " FLAGS_OUT " c->rip = B + 0x%" PRIx64 "ull; api->step(c); __builtin_trap(); }\n", off);
         return 1;
     case M(CLD):
         emit("fl &= ~(uint64_t)F_DF; c->flags = fl;\n");
@@ -3319,6 +3333,85 @@ static int jump_table(Function fn, const Insn *list, size_t n, uint64_t *work, s
     return 1;
 }
 
+static int bbrecomp_is_verified_ind_tail(const Insn *list, size_t count, size_t jmp_idx,
+                                         const uint64_t *targets, size_t target_count) {
+    if (!tso_is_epilogue_indirect_tail_at(list, count, jmp_idx, targets, target_count)) return 0;
+    int tgt_reg = -1, is_mem = 0;
+    if (!tso_indirect_tail_target(&list[jmp_idx].in, &tgt_reg, &is_mem)) return 0;
+    if (!is_mem) return 1;
+    const int fp_cand = count >= 2 &&
+        list[0].in.mnemonic == M(PUSH) && list[0].in.count >= 1 &&
+        tso_is_reg(&list[0].in.op[0], RBP) && list[0].in.op[0].size == 8 &&
+        list[1].in.mnemonic == M(MOV) && list[1].in.count >= 2 &&
+        tso_is_reg(&list[1].in.op[0], RBP) && tso_is_reg(&list[1].in.op[1], RSP) &&
+        list[1].in.op[0].size == 8 && list[1].in.op[1].size == 8 &&
+        !tso_has_target(targets, target_count, list[1].off);
+    size_t ts = jmp_idx;
+    while (ts > 0 && list[ts - 1].off + list[ts - 1].in.length == list[ts].off) {
+        const BbInsn *pk = &list[ts - 1].in;
+        const int pm = pk->mnemonic;
+        if (pm == M(LEAVE)) { --ts; break; }
+        if (pm == M(POP) && pk->count >= 1 && tso_is_gpr64(&pk->op[0])) {
+            if (pk->op[0].reg == RSP || (tgt_reg >= 0 && pk->op[0].reg == tgt_reg)) return 0;
+            --ts;
+            if (tso_has_target(targets, target_count, list[ts].off)) break;
+            continue;
+        }
+        if (pm == M(NOP) || (pm == M(ADD) && pk->count >= 2 && tso_is_reg(&pk->op[0], RSP) &&
+                             pk->op[1].type == OP_IMM && pk->op[1].disp >= 0)) {
+            --ts;
+            if (tso_has_target(targets, target_count, list[ts].off)) break;
+            continue;
+        }
+        break;
+    }
+    uint64_t cs_bytes = 0, pro_depth = 0;
+    int saw_and = 0;
+    for (size_t pi = fp_cand ? 2 : 0; pi < count; ++pi) {
+        if (pi > 0 && list[pi - 1].off + list[pi - 1].in.length != list[pi].off) break;
+        if (pi > 0 && tso_has_target(targets, target_count, list[pi].off)) break;
+        const BbInsn *in = &list[pi].in;
+        if (in->mnemonic == M(NOP)) continue;
+        if (in->mnemonic == M(PUSH) && in->count >= 1 && tso_is_gpr64(&in->op[0]) &&
+            in->op[0].reg != RSP) {
+            cs_bytes += 8;
+            continue;
+        }
+        break;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (i > 0 && list[i - 1].off + list[i - 1].in.length != list[i].off) break;
+        if (i > 0 && tso_has_target(targets, target_count, list[i].off)) break;
+        const BbInsn *in = &list[i].in;
+        const int m = in->mnemonic;
+        if (m == M(NOP)) continue;
+        if (!saw_and && m == M(PUSH) && in->count >= 1 && in->op[0].size != 2 &&
+            !tso_is_mem_base_or_index(&in->op[0], RSP)) {
+            pro_depth += 8;
+            continue;
+        }
+        if (fp_cand && i == 1 && m == M(MOV) && in->count >= 2 &&
+            tso_is_reg(&in->op[0], RBP) && tso_is_reg(&in->op[1], RSP) &&
+            in->op[0].size == 8 && in->op[1].size == 8) continue;
+        if (fp_cand && !saw_and && m == M(AND) && in->count >= 2 &&
+            tso_is_reg(&in->op[0], RSP) && in->op[0].size == 8 &&
+            in->op[1].type == OP_IMM && in->op[1].disp <= -16 && in->op[1].disp >= -4096 &&
+            ((uint64_t)(-in->op[1].disp) & ((uint64_t)(-in->op[1].disp) - 1)) == 0) {
+            saw_and = 1;
+            pro_depth = 0;
+            continue;
+        }
+        if (m == M(SUB) && in->count >= 2 && tso_is_reg(&in->op[0], RSP) &&
+            in->op[0].size == 8 && in->op[1].type == OP_IMM && in->op[1].disp > 0 &&
+            in->op[1].disp <= 0x100000) {
+            pro_depth += (uint64_t)in->op[1].disp;
+            break;
+        }
+        break;
+    }
+    return tso_tail_restores_rsp(list, count, ts, jmp_idx, fp_cand, saw_and, pro_depth, cs_bytes);
+}
+
 static Insn *decode(Function fn, size_t *count) {
     Insn *list = NULL;
     size_t n = 0, capacity = 0;
@@ -3389,7 +3482,7 @@ static Insn *decode(Function fn, size_t *count) {
         qsort(bt, bt_count, sizeof(*bt), by_offset);
         for (size_t k = 0; k < ind_jmp_count; ++k) {
             const Insn *found = bsearch(&ind_jmps[k], list, n, sizeof(*list), by_offset);
-            if (found && tso_is_epilogue_indirect_tail_at(list, n, (size_t)(found - list), bt, bt_count)) {
+            if (found && bbrecomp_is_verified_ind_tail(list, n, (size_t)(found - list), bt, bt_count)) {
                 ++epilogue_ind_tails;
             } else {
                 computed_jump = 1;
@@ -4039,10 +4132,10 @@ static int is_vop_16_or_32(const char *call_start, size_t rem, const char *fn_na
 }
 
 static int is_single_ordered_vld16(const char *s, size_t len, size_t *out_off, int *out_is_v16) {
+    /* Restrict barrier coalescing to 32B rc_v32 and BbVec (rc_vld); 16B rc_v16 uses dual ldapr/stlr. */
     const char *fn = "rc_vld(";
     int is_v16 = 0;
     const char *p = find_word(s, len, fn);
-    if (!p) { fn = "rc_v16_ld("; is_v16 = 1; p = find_word(s, len, fn); }
     if (!p) { fn = "rc_v32_ld_into("; is_v16 = 2; p = find_word(s, len, fn); }
     if (!p) return 0;
     const size_t flen = strlen(fn);
@@ -4072,10 +4165,10 @@ static int is_single_ordered_vld16(const char *s, size_t len, size_t *out_off, i
 }
 
 static int is_single_ordered_vst16(const char *s, size_t len, size_t *out_off, int *out_is_v16) {
+    /* Restrict barrier coalescing to 32B rc_v32 and BbVec (rc_vst); 16B rc_v16 uses dual ldapr/stlr. */
     const char *fn = "rc_vst(";
     int is_v16 = 0;
     const char *p = find_word(s, len, fn);
-    if (!p) { fn = "rc_v16_st("; is_v16 = 1; p = find_word(s, len, fn); }
     if (!p) { fn = "rc_v32_st("; is_v16 = 2; p = find_word(s, len, fn); }
     if (!p) return 0;
     const size_t flen = strlen(fn);
@@ -4170,6 +4263,15 @@ static int bbrecomp_has_no_vec_verified(uint64_t target) {
     if (!no_vec_verified || !recompiled) return 0;
     const uint64_t *found = bsearch(&target, recompiled, function_count, sizeof(*recompiled), by_offset);
     return found ? no_vec_verified[(size_t)(found - recompiled)] : 0;
+}
+
+static uint32_t bbrecomp_callee_stack_args(uint64_t target, void *ctx) {
+    (void)ctx;
+    const char *name = import_name(target);
+    if (name) return direct_import_kind(name) != DI_NONE ? 0u : UINT32_MAX;
+    if (!callee_max_stack_arg_bytes || !recompiled) return UINT32_MAX;
+    const uint64_t *found = bsearch(&target, recompiled, function_count, sizeof(*recompiled), by_offset);
+    return found ? callee_max_stack_arg_bytes[(size_t)(found - recompiled)] : UINT32_MAX;
 }
 
 static uint8_t bbrecomp_callee_noescape(uint64_t target, void *ctx) {
@@ -4391,6 +4493,21 @@ static void compute_bb_ro_guard_in(Range f, const Insn *list, size_t count,
                 } else {
                     r_out &= (uint16_t)~(1u << d);
                 }
+            } else if (m == M(ADD) && in->count >= 2 && !in->lock && !in->rep && !in->repne &&
+                       gpr(&in->op[0]) && in->op[0].size == 8 && in->op[0].reg < 16 &&
+                       in->op[1].type == OP_IMM && (r_out & (1u << in->op[0].reg))) {
+                const int d = in->op[0].reg;
+                r_off_out[d] += (uint64_t)in->op[1].disp;
+                g_out &= (uint16_t)~(1u << d);
+            } else if (m == M(LEA) && in->count >= 2 &&
+                       gpr(&in->op[0]) && in->op[0].size == 8 && in->op[0].reg < 16 &&
+                       in->op[1].type == OP_AGEN && in->op[1].base < 16 &&
+                       in->op[1].index == 0xff && !in->op[1].segment &&
+                       (r_out & (1u << in->op[1].base))) {
+                const int d = in->op[0].reg;
+                r_off_out[d] = r_off_out[in->op[1].base] + (uint64_t)in->op[1].disp;
+                r_out |= (uint16_t)(1u << d);
+                g_out &= (uint16_t)~(1u << d);
             } else {
                 const uint16_t w = ro_written_gpr_mask(in);
                 g_out &= (uint16_t)~w;
@@ -4738,6 +4855,7 @@ static int is_nonvec_direct_import(DirectImportKind di) {
     switch (di) {
     case DI_LDIV: case DI_TSC:
     case DI_WCSLEN: case DI_WMEMCMP: case DI_WCSCMP: case DI_WCSCHR: case DI_WCSRCHR:
+    case DI_PTHREAD_SELF: case DI_CXA_GUARD_ACQUIRE:
     case DI_I0_U8: case DI_I0_U64:
     case DI_I1_I32: case DI_I1_U64:
     case DI_I2_I32: case DI_I2_U64:
@@ -4835,11 +4953,12 @@ static void generate(Function fn, uint64_t *stats) {
             for (size_t i = 0; i < count; ++i)
                 if (no_return(list[i].off, &list[i].in)) noret_calls[i] = 1;
         }
-        func_tso_stack = analyze_stack_frame_ip_guard(list, count, targets, target_count, tsp,
-                                                      active_patch_count, computed_jump, f.start, f.end,
-                                                      noret_calls, 0, bbrecomp_callee_noescape, NULL,
-                                                      table_targets, table_target_count, all_jt_bounds_verified,
-                                                      has_stack_chk_guard_got ? stack_chk_guard_got : 0);
+        func_tso_stack = analyze_stack_frame_ip_guard_sa(list, count, targets, target_count, tsp,
+                                                         active_patch_count, computed_jump, f.start, f.end,
+                                                         noret_calls, 0, bbrecomp_callee_noescape,
+                                                         bbrecomp_callee_stack_args, NULL,
+                                                         table_targets, table_target_count, all_jt_bounds_verified,
+                                                         has_stack_chk_guard_got ? stack_chk_guard_got : 0);
         if (!tso_spill_band_enabled) {
             func_tso_stack.has_priv_spill_band = 0;
             func_tso_stack.has_canary_slot = 0;
@@ -4938,11 +5057,12 @@ static void generate(Function fn, uint64_t *stats) {
             memset(has_patch, 0, count ? count : 1);
             fseek(out, body, SEEK_SET);
             if (!snippet_mode && tso_stack) {
-                func_tso_stack = analyze_stack_frame_ip_guard(list, count, targets, target_count, tsp,
-                                                              active_patch_count, computed_jump, f.start, f.end,
-                                                              noret_calls, 1, bbrecomp_callee_noescape, NULL,
-                                                              table_targets, table_target_count, all_jt_bounds_verified,
-                                                              has_stack_chk_guard_got ? stack_chk_guard_got : 0);
+                func_tso_stack = analyze_stack_frame_ip_guard_sa(list, count, targets, target_count, tsp,
+                                                                 active_patch_count, computed_jump, f.start, f.end,
+                                                                 noret_calls, 1, bbrecomp_callee_noescape,
+                                                                 bbrecomp_callee_stack_args, NULL,
+                                                                 table_targets, table_target_count, all_jt_bounds_verified,
+                                                                 has_stack_chk_guard_got ? stack_chk_guard_got : 0);
                 if (!tso_spill_band_enabled) {
                     func_tso_stack.has_priv_spill_band = 0;
                     func_tso_stack.has_canary_slot = 0;
@@ -5029,6 +5149,19 @@ static void generate(Function fn, uint64_t *stats) {
                                x->in.op[1].base == 0xfe && x->in.op[1].index == 0xff && !x->in.op[1].segment &&
                                !is_redirect_site(x->off, NULL)) {
                         ro_base_off[x->in.op[0].reg] = x->off + x->in.length + (uint64_t)x->in.op[1].disp;
+                        ro_base_mask |= 1u << x->in.op[0].reg;
+                        guard_ptr_mask &= ~(1u << x->in.op[0].reg);
+                    } else if (x->in.mnemonic == M(ADD) && x->in.count >= 2 && !x->in.lock && !x->in.rep && !x->in.repne &&
+                               gpr(&x->in.op[0]) && x->in.op[0].size == 8 && x->in.op[0].reg < 16 &&
+                               x->in.op[1].type == OP_IMM && (ro_base_mask & (1u << x->in.op[0].reg))) {
+                        ro_base_off[x->in.op[0].reg] += (uint64_t)x->in.op[1].disp;
+                        guard_ptr_mask &= ~(1u << x->in.op[0].reg);
+                    } else if (x->in.mnemonic == M(LEA) && x->in.count >= 2 &&
+                               gpr(&x->in.op[0]) && x->in.op[0].size == 8 && x->in.op[0].reg < 16 &&
+                               x->in.op[1].type == OP_AGEN && x->in.op[1].base < 16 &&
+                               x->in.op[1].index == 0xff && !x->in.op[1].segment &&
+                               (ro_base_mask & (1u << x->in.op[1].base))) {
+                        ro_base_off[x->in.op[0].reg] = ro_base_off[x->in.op[1].base] + (uint64_t)x->in.op[1].disp;
                         ro_base_mask |= 1u << x->in.op[0].reg;
                         guard_ptr_mask &= ~(1u << x->in.op[0].reg);
                     } else if (tso_stack && has_stack_chk_guard_got &&
@@ -5740,6 +5873,12 @@ int main(int argc, char **argv) {
         cs_verified = calloc(function_count, 1);
         no_vec_verified = calloc(function_count, 1);
         param_noescape = calloc(function_count, 1);
+        callee_max_stack_arg_bytes = malloc(function_count * sizeof(*callee_max_stack_arg_bytes));
+        for (size_t fi = 0; fi < function_count; ++fi) callee_max_stack_arg_bytes[fi] = UINT32_MAX;
+        size_t *sa_edge_start = calloc(function_count, sizeof(*sa_edge_start));
+        size_t *sa_edge_end = calloc(function_count, sizeof(*sa_edge_end));
+        size_t *sa_edges = NULL;
+        size_t sa_edge_count = 0, sa_edge_cap = 0;
         size_t *cs_edge_start = calloc(function_count, sizeof(*cs_edge_start));
         size_t *cs_edge_end = calloc(function_count, sizeof(*cs_edge_end));
         size_t *cs_edges = NULL;
@@ -5801,6 +5940,44 @@ int main(int argc, char **argv) {
             uint8_t *noret = calloc(count, 1);
             for (size_t i = 0; i < count; ++i)
                 if (no_return(list[i].off, &list[i].in)) noret[i] = 1;
+
+            /* ---- Interprocedural incoming stack-argument byte bound (local + tail edges) ---- */
+            if (tso_stack) {
+                const int jt_ok_sa = all_jt_bounds_verified && table_target_count > 0;
+                uint32_t local_sa = tso_local_max_stack_arg_bytes(
+                    list, count, targets, target_count, computed_jump, f.start, f.end,
+                    0, 0, jt_ok_sa ? table_targets : NULL, jt_ok_sa ? table_target_count : 0,
+                    all_jt_bounds_verified);
+                sa_edge_start[fi] = sa_edge_count;
+                if (local_sa != UINT32_MAX) {
+                    for (size_t i = 0; i < count; ++i) {
+                        const BbInsn *in = &list[i].in;
+                        if (!tso_is_out_of_func_jmp(list[i].off, in, f.start, f.end)) continue;
+                        const uint64_t tgt = list[i].off + (uint64_t)in->op[0].disp;
+                        const char *iname = import_name(tgt);
+                        if (iname) {
+                            if (direct_import_kind(iname) == DI_NONE) {
+                                local_sa = UINT32_MAX;
+                                break;
+                            }
+                            continue;
+                        }
+                        const uint64_t *found = bsearch(&tgt, recompiled, function_count, sizeof(*recompiled), by_offset);
+                        if (!found) {
+                            local_sa = UINT32_MAX;
+                            break;
+                        }
+                        if (sa_edge_count == sa_edge_cap) {
+                            sa_edge_cap = sa_edge_cap ? sa_edge_cap * 2 : 4096;
+                            sa_edges = realloc(sa_edges, sa_edge_cap * sizeof(*sa_edges));
+                        }
+                        sa_edges[sa_edge_count++] = (size_t)(found - recompiled);
+                    }
+                }
+                callee_max_stack_arg_bytes[fi] = local_sa;
+                if (local_sa != UINT32_MAX) sa_edge_end[fi] = sa_edge_count;
+                else sa_edge_end[fi] = sa_edge_start[fi];
+            }
 
             /* ---- Callee-saved GPR preservation local check ---- */
             if (!computed_jump) {
@@ -6135,7 +6312,7 @@ int main(int argc, char **argv) {
                     }
                     if (in->mnemonic == M(JMP) && in->count >= 1 && in->op[0].type != OP_IMM) {
                         if (!jt_ok_cand &&
-                            !tso_is_epilogue_indirect_tail_at(list, count, i, targets, target_count)) {
+                            !bbrecomp_is_verified_ind_tail(list, count, i, targets, target_count)) {
                             has_bad = 1;
                             break;
                         }
@@ -6299,6 +6476,47 @@ int main(int argc, char **argv) {
         free(nv_edges);
         if (nv_null_out) fclose(nv_null_out);
 
+        /* Least-fixed-point propagation for callee_max_stack_arg_bytes[] over tail-call edges. */
+        if (tso_stack) {
+            int sa_converged = 0;
+            for (int round = 0; round < 256; ++round) {
+                int sa_changed = 0;
+                for (size_t fi = 0; fi < function_count; ++fi) {
+                    uint32_t cur = callee_max_stack_arg_bytes[fi];
+                    if (cur == UINT32_MAX) continue;
+                    for (size_t e = sa_edge_start[fi]; e < sa_edge_end[fi]; ++e) {
+                        const uint32_t tv = callee_max_stack_arg_bytes[sa_edges[e]];
+                        if (tv > cur) {
+                            cur = tv;
+                            sa_changed = 1;
+                            if (cur == UINT32_MAX) break;
+                        }
+                    }
+                    callee_max_stack_arg_bytes[fi] = cur;
+                }
+                if (!sa_changed) {
+                    sa_converged = 1;
+                    break;
+                }
+            }
+            if (!sa_converged) {
+                /* Safe over-approximation if any deep tail-call chain did not converge. */
+                for (size_t fi = 0; fi < function_count; ++fi) {
+                    for (size_t e = sa_edge_start[fi]; e < sa_edge_end[fi]; ++e) {
+                        if (callee_max_stack_arg_bytes[sa_edges[e]] > callee_max_stack_arg_bytes[fi]) {
+                            callee_max_stack_arg_bytes[fi] = UINT32_MAX;
+                            break;
+                        }
+                    }
+                }
+            }
+            for (size_t fi = 0; fi < function_count; ++fi)
+                if (callee_max_stack_arg_bytes[fi] == 0) ++stack_arg_zero_fns;
+        }
+        free(sa_edge_start);
+        free(sa_edge_end);
+        free(sa_edges);
+
         /* Up to 16-round bottom-up least fixed point for param_noescape[]. */
         if (tso_stack && ne_cand_count) {
             uint8_t *next_ne = calloc(function_count, 1);
@@ -6312,11 +6530,12 @@ int main(int argc, char **argv) {
                     if (mask == 0x3fu) continue;
                     for (int a = 0; a < 6; ++a) {
                         if (mask & (1u << a)) continue;
-                        if (tso_taint_non_escaping_ex(nc->list, nc->count, nc->fp_candidate,
+                        if (tso_taint_non_escaping_sa(nc->list, nc->count, nc->fp_candidate,
                                                       nc->callee_saved_bytes, nc->pro_push_end,
                                                       fn.offset, fn.offset + fn.size, nc->noret,
                                                       nc->in_tail_arr, (uint16_t)(1u << ne_arg_regs[a]),
-                                                      bbrecomp_callee_noescape, NULL,
+                                                      bbrecomp_callee_noescape,
+                                                      bbrecomp_callee_stack_args, NULL,
                                                       0, nc->jt_targets, nc->jt_target_count,
                                                       nc->all_jt_bounds_verified,
                                                       nc->frame_depth_ok, nc->frame_bottom,
@@ -6395,14 +6614,14 @@ int main(int argc, char **argv) {
     emit("    rc = api;\n    *count = sizeof(table) / sizeof(table[0]);\n    return table;\n}\n");
     fclose(out);
     const uint64_t tso_relaxed = tso_mem.ro + tso_mem.stack + tso_mem.cs + tso_mem.ret + tso_mem.func;
-    printf("%zu functions (%llu ordered, %llu relaxed; v16 %llu [zero_ymm %llu, xh %llu], bbvec %llu; stack_private %llu, spill_band %llu, canary_slot %llu, callee_save_only %llu, fp_valid %llu, ro_got %zu, guard_got %s, noescape_fns %llu, cs_verified %llu, cs_calls %llu, no_vec_verified %llu, no_vec_calls %llu; direct imports %s; dead-flag elim %s: %" PRIu64 "/%" PRIu64 " = %.1f%%), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " epilogue ind tails, %" PRIu64 " indirect jumps left; ret clones %" PRIu64 "\n",
+    printf("%zu functions (%llu ordered, %llu relaxed; v16 %llu [zero_ymm %llu, xh %llu], bbvec %llu; stack_private %llu, spill_band %llu, canary_slot %llu, callee_save_only %llu, fp_valid %llu, ro_got %zu, guard_got %s, noescape_fns %llu, stack_arg_zero %llu, cs_verified %llu, cs_calls %llu, no_vec_verified %llu, no_vec_calls %llu; direct imports %s; dead-flag elim %s: %" PRIu64 "/%" PRIu64 " = %.1f%%), %" PRIu64 " instructions: %" PRIu64 " in C (%.0f%%), the rest in the interpreter; %d files; %" PRIu64 " jump tables decoded, %" PRIu64 " epilogue ind tails, %" PRIu64 " indirect jumps left; ret clones %" PRIu64 "\n",
            function_count, (unsigned long long)ordered_funcs, (unsigned long long)relaxed_funcs,
            (unsigned long long)v16_funcs, (unsigned long long)v16_zero_ymm_funcs, (unsigned long long)v16_xh_funcs, (unsigned long long)bbvec_funcs,
            (unsigned long long)stack_private_funcs, (unsigned long long)spill_band_funcs, (unsigned long long)canary_slot_funcs,
            (unsigned long long)callee_save_funcs,
            (unsigned long long)fp_valid_funcs, ro_got_count,
            has_stack_chk_guard_got ? "yes" : "no",
-           (unsigned long long)noescape_fn_count,
+           (unsigned long long)noescape_fn_count, (unsigned long long)stack_arg_zero_fns,
            (unsigned long long)cs_verified_funcs, (unsigned long long)cs_calls_preserved,
            (unsigned long long)no_vec_verified_funcs, (unsigned long long)no_vec_calls_preserved,
            direct_imports ? "on" : "off",
@@ -6425,5 +6644,6 @@ int main(int argc, char **argv) {
     free(cs_verified);
     free(no_vec_verified);
     free(param_noescape);
+    free(callee_max_stack_arg_bytes);
     return 0;
 }

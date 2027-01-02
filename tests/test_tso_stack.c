@@ -527,6 +527,8 @@ static void test_callee_save_private(void) {
     assert(tso_is_callee_save_insn(spap, pop_add_pop, 10, 8, NULL, 0, NULL, 0, 0x00, 0x28) == 1); /* pop rbp */
 }
 
+static uint8_t mock_callee_noescape(uint64_t target, void *ctx);
+
 static void test_epilogue_indirect_tail(void) {
     /* 1. pop rbp; jmp rax */
     TsoInsn t1[] = {
@@ -590,6 +592,81 @@ static void test_epilogue_indirect_tail(void) {
         mk_in(0x10, M(JMP), 1, mk_reg(RAX, 8), none_op()),
     };
     assert(tso_is_epilogue_indirect_tail_at(t7, 4, 3, NULL, 0) == 0);
+
+    /* 8. Positive: pop rbx; pop rbp; jmp [rax+0x48] */
+    TsoInsn t8[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(PUSH), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x0c, M(POP), 1, mk_reg(RBX, 8), none_op()),
+        mk_in(0x10, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x14, M(JMP), 1, mk_mem(RAX, 0x48, 8), none_op()),
+    };
+    assert(tso_is_epilogue_indirect_tail_at(t8, 6, 5, NULL, 0) == 1);
+    TsoStackInfo s8 = analyze_stack_frame(t8, 6, NULL, 0, NULL, 0, 0, 0x00, 0x18);
+    assert(s8.stack_private == 1 && s8.fp_valid == 1 && s8.callee_save_private == 1);
+
+    /* 9. Positive: frameless add rsp, N; jmp [rax+0x28] */
+    TsoInsn t9[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x28, 4)),
+        mk_in(0x04, M(MOV), 2, mk_mem(RSP, 8, 8), mk_reg(RDI, 8)),
+        mk_in(0x08, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x28, 4)),
+        mk_in(0x0c, M(JMP), 1, mk_mem(RAX, 0x28, 8), none_op()),
+    };
+    assert(tso_is_epilogue_indirect_tail_at(t9, 4, 3, NULL, 0) == 1);
+    TsoStackInfo s9 = analyze_stack_frame(t9, 4, NULL, 0, NULL, 0, 0, 0x00, 0x10);
+    assert(s9.stack_private == 1 && s9.fp_valid == 0 && s9.frame_depth == 0x28);
+
+    /* 10. Negative: indexed jump table jmp [rax+rcx*8] */
+    BbOp idx_mem = mk_mem(RAX, 0, 8);
+    idx_mem.index = RCX;
+    idx_mem.scale = 8;
+    TsoInsn t10[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x0c, M(JMP), 1, idx_mem, none_op()),
+    };
+    assert(tso_is_epilogue_indirect_tail_at(t10, 4, 3, NULL, 0) == 0);
+
+    /* 11. Negative: pop rax; jmp [rax+0x10] (base popped in epilogue) */
+    TsoInsn t11[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(PUSH), 1, mk_reg(RAX, 8), none_op()),
+        mk_in(0x0c, M(POP), 1, mk_reg(RAX, 8), none_op()),
+        mk_in(0x10, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x14, M(JMP), 1, mk_mem(RAX, 0x10, 8), none_op()),
+    };
+    assert(tso_is_epilogue_indirect_tail_at(t11, 6, 5, NULL, 0) == 0);
+
+    /* 12. Negative: jmp [rsp+8] */
+    TsoInsn t12[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x0c, M(JMP), 1, mk_mem(RSP, 8, 8), none_op()),
+    };
+    assert(tso_is_epilogue_indirect_tail_at(t12, 4, 3, NULL, 0) == 0);
+
+    /* 13. Negative: frameless add rsp doesn't restore full pro_depth */
+    TsoInsn t13[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x04, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x08, M(JMP), 1, mk_mem(RAX, 0x28, 8), none_op()),
+    };
+    assert(analyze_stack_frame(t13, 3, NULL, 0, NULL, 0, 0, 0x00, 0x0c).stack_private == 0);
+
+    /* 14. Negative: tainted base in jmp [rax+0x10] */
+    TsoInsn t14[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RBP, -8)),
+        mk_in(0x0c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x10, M(JMP), 1, mk_mem(RAX, 0x10, 8), none_op()),
+    };
+    assert(analyze_stack_frame_ip(t14, 5, NULL, 0, NULL, 0, 0, 0x00, 0x14,
+                                  NULL, 0, mock_callee_noescape, NULL, NULL, 0, 0).stack_private == 0);
 }
 
 static void test_frameless_pop_rbp(void) {
@@ -2050,7 +2127,9 @@ static void test_spill_band_and_canary_slot(void) {
     alias[11] = mk_in(0x2c, M(NOP), 0, none_op(), none_op());
     TsoStackInfo sa = analyze_stack_frame_ip_guard(alias, 15, NULL, 0, NULL, 0, 0,
                                                    0, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
-    assert(sa.canary_prologue_plain && sa.canary_store_off == 0x14 && !sa.has_canary_slot);
+    /* Soundness: canary store must NOT be relaxed when slot address may be aliased/escaped. */
+    assert(!sa.canary_prologue_plain && !sa.has_canary_slot);
+    assert(!tso_op_is_priv_stack(sa, &alias[5].in.op[0]));
     assert(!tso_op_is_priv_stack(sa, &alias[9].in.op[1]));
 
     /* Negative canary: overwritten in body -> rejected. */
@@ -2065,12 +2144,12 @@ static void test_spill_band_and_canary_slot(void) {
                                                        0x00, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
     assert(!sc_lea.has_canary_slot && !sc_lea.canary_prologue_plain);
 
-    /* Negative canary: address-taken below canary via LEA [rbp - 0x40] -> rejected. */
+    /* Negative canary: address-taken below canary via LEA [rbp - 0x40] -> rejected (load AND store). */
     canary_ok[8] = mk_in(0x20, M(LEA), 2, mk_reg(RSI, 8), mk_agen(RBP, -0x40));
     TsoStackInfo sc_below = analyze_stack_frame_ip_guard(canary_ok, 15, NULL, 0, NULL, 0, 0,
                                                          0x00, 0x3c, NULL, 0, NULL, NULL, NULL, 0, 0, guard_got);
-    assert(!sc_below.has_canary_slot && sc_below.canary_prologue_plain);
-    assert(sc_below.canary_store_off == 0x14);
+    assert(!sc_below.has_canary_slot && !sc_below.canary_prologue_plain);
+    assert(!tso_op_is_priv_stack(sc_below, &canary_ok[5].in.op[0]));
     assert(!tso_op_is_priv_stack(sc_below, &canary_ok[11].in.op[1]));
 
     /* Negative canary: GPR copy of RBP -> rejected. */
@@ -2229,6 +2308,125 @@ static void test_spill_band_bounds(void) {
     assert(!analyze_stack_frame(idx, 8, NULL, 0, NULL, 0, 0, 0, 32).has_priv_spill_band);
 }
 
+static uint32_t mock_callee_sa(uint64_t target, void *ctx) {
+    (void)ctx;
+    if (target == 0x1000) return 0;
+    if (target == 0x2000) return 8;
+    return UINT32_MAX;
+}
+
+static uint8_t mock_callee_ne_sa(uint64_t target, void *ctx) {
+    (void)ctx;
+    if (target == 0x1000) return 0x00u; /* escapes all args if passed, but reads 0 stack arg bytes */
+    if (target == 0x2000) return 0x3fu; /* escapes no args, but reads 8 stack arg bytes */
+    return 0x00u;
+}
+
+static void test_callee_stack_args(void) {
+    /* Local bound: 0 bytes (leaf & FP) */
+    TsoInsn leaf0[] = {
+        mk_in(0x00, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RDI, 8, 8)),
+        mk_in(0x04, M(RET), 0, none_op(), none_op()),
+    };
+    assert(tso_local_max_stack_arg_bytes(leaf0, 2, NULL, 0, 0, 0x00, 0x08, 0, 0, NULL, 0, 0) == 0);
+
+    TsoInsn fp8[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RBP, 0x10, 8)),
+        mk_in(0x0c, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    assert(tso_local_max_stack_arg_bytes(fp8, 5, NULL, 0, 0, 0x00, 0x14, 0, 0, NULL, 0, 0) == 8);
+
+    fp8[2].in.op[1].disp = 0x18;
+    assert(tso_local_max_stack_arg_bytes(fp8, 5, NULL, 0, 0, 0x00, 0x14, 0, 0, NULL, 0, 0) == 16);
+
+    /* Frameless [rsp + pro_depth + 8] */
+    TsoInsn fr8[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x04, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RSP, 0x28, 8)),
+        mk_in(0x08, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x20, 4)),
+        mk_in(0x0c, M(RET), 0, none_op(), none_op()),
+    };
+    assert(tso_local_max_stack_arg_bytes(fr8, 4, NULL, 0, 0, 0x00, 0x10, 0, 0, NULL, 0, 0) == 8);
+
+    /* Negative: indexed [rbp+idx] -> UINT32_MAX */
+    BbOp rbp_idx = mk_mem(RBP, 0x10, 8);
+    rbp_idx.index = RCX;
+    rbp_idx.scale = 8;
+    fp8[2].in.op[1] = rbp_idx;
+    assert(tso_local_max_stack_arg_bytes(fp8, 5, NULL, 0, 0, 0x00, 0x14, 0, 0, NULL, 0, 0) == UINT32_MAX);
+
+    /* Negative: escaping RBP/RSP -> UINT32_MAX */
+    fp8[2] = mk_in(0x08, M(MOV), 2, mk_reg(RAX, 8), mk_reg(RBP, 8));
+    assert(tso_local_max_stack_arg_bytes(fp8, 5, NULL, 0, 0, 0x00, 0x14, 0, 0, NULL, 0, 0) == UINT32_MAX);
+
+    /* Negative: computed_jump -> UINT32_MAX */
+    assert(tso_local_max_stack_arg_bytes(leaf0, 2, NULL, 0, 1, 0x00, 0x08, 0, 0, NULL, 0, 0) == UINT32_MAX);
+
+    /* Negative: unverified indirect tail -> UINT32_MAX */
+    TsoInsn ind_tail[] = {
+        mk_in(0x00, M(PUSH), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x04, M(MOV), 2, mk_reg(RBP, 8), mk_reg(RSP, 8)),
+        mk_in(0x08, M(POP), 1, mk_reg(RBP, 8), none_op()),
+        mk_in(0x0c, M(JMP), 1, mk_reg(RAX, 8), none_op()),
+    };
+    assert(tso_local_max_stack_arg_bytes(ind_tail, 4, NULL, 0, 0, 0x00, 0x10, 0, 0, NULL, 0, 0) == UINT32_MAX);
+
+    /* Negative: INT3 -> UINT32_MAX */
+    TsoInsn int3_fn[] = {
+        mk_in(0x00, M(INT3), 0, none_op(), none_op()),
+        mk_in(0x04, M(RET), 0, none_op(), none_op()),
+    };
+    assert(tso_local_max_stack_arg_bytes(int3_fn, 2, NULL, 0, 0, 0x00, 0x08, 0, 0, NULL, 0, 0) == UINT32_MAX);
+
+    /* tso_outgoing_prefix_sa: skips K=0, caps finite K=8, keeps unbounded */
+    TsoInsn out_fn[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x04, M(MOV), 2, mk_mem(RSP, 0x20, 8), mk_reg(RDI, 8)),
+        mk_in(0x08, M(CALL), 1, mk_imm(0x1000 - 0x08, 4), none_op()),
+        mk_in(0x0c, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x10, M(RET), 0, none_op(), none_op()),
+    };
+    assert(tso_outgoing_prefix_sa(out_fn, 5, NULL, NULL, NULL, 0, NULL, NULL) == 0x28);
+    assert(tso_outgoing_prefix_sa(out_fn, 5, NULL, NULL, NULL, 0, mock_callee_sa, NULL) == 0);
+    out_fn[2].in.op[0].disp = 0x2000 - 0x08;
+    assert(tso_outgoing_prefix_sa(out_fn, 5, NULL, NULL, NULL, 0, mock_callee_sa, NULL) == 8);
+    out_fn[2].in.op[0].disp = 0x3000 - 0x08;
+    assert(tso_outgoing_prefix_sa(out_fn, 5, NULL, NULL, NULL, 0, mock_callee_sa, NULL) == 0x28);
+
+    /* tso_taint_non_escaping_sa: preserves st across K==0 call with clean arg regs, rejects K==8 or tainted arg */
+    TsoInsn sp_fn[] = {
+        mk_in(0x00, M(SUB), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x04, M(LEA), 2, mk_reg(RAX, 8), mk_agen(RSP, 0x20)),
+        mk_in(0x08, M(MOV), 2, mk_mem(RSP, 0x10, 8), mk_reg(RAX, 8)),
+        mk_in(0x0c, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x10, M(CALL), 1, mk_imm(0x1000 - 0x10, 4), none_op()),
+        mk_in(0x14, M(MOV), 2, mk_reg(RAX, 8), mk_mem(RSP, 0x10, 8)),
+        mk_in(0x18, M(MOV), 2, mk_reg(RCX, 8), mk_mem(RAX, 0, 8)),
+        mk_in(0x1c, M(XOR), 2, mk_reg(RAX, 4), mk_reg(RAX, 4)),
+        mk_in(0x20, M(ADD), 2, mk_reg(RSP, 8), mk_imm(0x40, 4)),
+        mk_in(0x24, M(RET), 0, none_op(), none_op()),
+    };
+    uint8_t sp_tail[10] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1};
+    /* Positive: K == 0 preserves st, dereference never escapes. */
+    assert(tso_taint_non_escaping_sa(sp_fn, 10, 0, 0, 0, 0x00, 0x28, NULL, sp_tail, 0,
+                                     mock_callee_ne_sa, mock_callee_sa, NULL,
+                                     0, NULL, 0, 0, 1, 0, 0x40, 0, 0) == 1);
+    /* Negative: K == 8 rejects while st != 0. */
+    sp_fn[4].in.op[0].disp = 0x2000 - 0x10;
+    assert(tso_taint_non_escaping_sa(sp_fn, 10, 0, 0, 0, 0x00, 0x28, NULL, sp_tail, 0,
+                                     mock_callee_ne_sa, mock_callee_sa, NULL,
+                                     0, NULL, 0, 0, 1, 0, 0x40, 0, 0) == 0);
+    /* Negative: tainted RDI passed to escaping K == 0 callee is STILL rejected. */
+    sp_fn[4].in.op[0].disp = 0x1000 - 0x10;
+    sp_fn[3] = mk_in(0x0c, M(MOV), 2, mk_reg(RDI, 8), mk_reg(RAX, 8));
+    assert(tso_taint_non_escaping_sa(sp_fn, 10, 0, 0, 0, 0x00, 0x28, NULL, sp_tail, 0,
+                                     mock_callee_ne_sa, mock_callee_sa, NULL,
+                                     0, NULL, 0, 0, 1, 0, 0x40, 0, 0) == 0);
+}
+
 static void test_taint_dead_ends(void) {
     TsoInsn list[] = {
         mk_in(0, M(SUB), 2, mk_reg(RSP, 8), mk_imm(64, 4)),
@@ -2244,6 +2442,23 @@ static void test_taint_dead_ends(void) {
         TsoStackInfo info = analyze_stack_frame(list, 6, NULL, 0, NULL, 0, 0, 0, 24);
         assert(info.stack_private == (ends[i] != M(INT3)));
         assert(!info.has_priv_spill_band);
+    }
+
+    /* UD2/HLT preserve spill_band when has_interp=0; INT3 rejects spill_band. */
+    TsoInsn sb[] = {
+        mk_in(0, M(SUB), 2, mk_reg(RSP, 8), mk_imm(64, 4)),
+        mk_in(4, M(LEA), 2, mk_reg(RDI, 8), mk_agen(RSP, 32)),
+        mk_in(8, M(MOV), 2, mk_mem(RSI, 0, 8), mk_reg(RDI, 8)),
+        mk_in(12, M(UD2), 0, none_op(), none_op()),
+        mk_in(16, M(ADD), 2, mk_reg(RSP, 8), mk_imm(64, 4)),
+        mk_in(20, M(RET), 0, none_op(), none_op()),
+    };
+    for (int i = 0; i < 3; ++i) {
+        sb[3].in.mnemonic = ends[i];
+        const int is_int3 = (ends[i] == M(INT3));
+        TsoStackInfo info = analyze_stack_frame_ex(sb, 6, NULL, 0, NULL, 0, 0, 0, 24, NULL, is_int3);
+        assert(info.stack_private == 0);
+        assert(info.has_priv_spill_band == (is_int3 ? 0 : 1));
     }
 }
 
@@ -2275,6 +2490,7 @@ int main(void) {
     test_large_func_over_4096();
     test_spill_band_and_canary_slot();
     test_spill_band_bounds();
+    test_callee_stack_args();
     test_taint_dead_ends();
     puts("test_tso_stack: PASS");
     return 0;

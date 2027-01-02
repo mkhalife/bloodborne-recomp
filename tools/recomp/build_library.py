@@ -50,8 +50,35 @@ ALLOWED_UNDEFINED = ['_memcpy', '_memset', '_memmove', '___divti3', '___udivti3'
 # The generator's flags (recomp.sh), without an SDK: clang's own headers, stand-ins for the four the
 # runtime's headers include, and built-ins kept on (-ffreestanding turns them off: 32% more code,
 # frames 60% slower).
-TARGET = f"--target={os.environ.get('BB_ARCH', platform.machine())}-apple-macos15"
-CFLAGS = [TARGET, '-O2', '-std=gnu11', '-ffp-contract=off', '-fno-strict-aliasing',
+TARGET_ARCH = os.environ.get('BB_ARCH', platform.machine())
+TARGET = f"--target={TARGET_ARCH}-apple-macos15"
+
+
+def detect_mac_cpu_flags():
+    if sys.platform != 'darwin' or TARGET_ARCH != 'arm64':
+        return []
+    override = os.environ.get('BB_MAC_CPU', '').strip()
+    if override == 'none':
+        return []
+    if override:
+        return [f'-mcpu={override}']
+
+    def sysctl_str(name):
+        try:
+            return subprocess.check_output(['sysctl', '-n', name], text=True, stderr=subprocess.DEVNULL).strip()
+        except (OSError, subprocess.CalledProcessError):
+            return ''
+
+    if sysctl_str('hw.optional.arm.FEAT_LRCPC2') != '1':
+        return []
+    sme = sysctl_str('hw.optional.arm.FEAT_SME')
+    brand = sysctl_str('machdep.cpu.brand_string')
+    if sme == '1' or re.match(r'^Apple M([2-9]|[1-9][0-9])\b', brand):
+        return ['-mcpu=apple-m2']
+    return []
+
+
+CFLAGS = [TARGET, *detect_mac_cpu_flags(), '-O2', '-std=gnu11', '-ffp-contract=off', '-fno-strict-aliasing',
           '-fvisibility=hidden', '-fno-stack-protector', '-nostdinc', '-w']
 PGO_FLUSH_SRC = (
     'extern int __llvm_profile_write_file(void);\n'
